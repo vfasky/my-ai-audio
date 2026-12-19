@@ -129,6 +129,9 @@ check_signed "$app"
 for helper in BluetoothHelper SpeechBridge FirmwareHelper; do
   check_signed "$app/Contents/Resources/native/$helper.app"
 done
+for dylib in libsherpa-onnx-c-api.dylib libonnxruntime.dylib; do
+  check_signed "$app/Contents/Resources/sherpa/$dylib"
+done
 xcrun stapler validate "$app"
 xcrun stapler validate "$dmg"
 spctl --assess --type execute --verbose=2 "$app"

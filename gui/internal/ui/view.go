@@ -20,6 +20,7 @@ import (
 	"github.com/vfasky/my-ai-audio/gui/internal/refinement"
 	"github.com/vfasky/my-ai-audio/gui/internal/vocabulary"
 	"github.com/vfasky/my-ai-audio/gui/internal/wordlists"
+	"github.com/vfasky/my-ai-audio/gui/internal/xasr"
 )
 
 type Device struct{ ID, Name string }
@@ -97,6 +98,14 @@ type Snapshot struct {
 	// OnlineHotwords opts into sending top-ranked personal vocabulary terms
 	// to supported online recognition engines.
 	OnlineHotwords bool
+	// XASRMirror selects the model download mirror ("auto", "official",
+	// "modelscope", "hf-mirror", "huggingface"); XASRHotwords enables local
+	// contextual biasing for X-ASR; XASRDownload and XASREngine report model
+	// download progress and resident recognizer status.
+	XASRMirror   string
+	XASRHotwords bool
+	XASRDownload xasr.DownloadSnapshot
+	XASREngine   xasr.EngineStatus
 	// AppProfiles are per-application writing style preferences; CurrentAppID
 	// and CurrentAppName identify the most recent external target application.
 	AppProfiles    []learning.AppProfile
@@ -132,6 +141,11 @@ type Actions struct {
 	SetLearn          func(bool)
 	SetEditLearn      func(bool)
 	SetOnlineHotwords func(bool)
+	SetXASRMirror     func(string)
+	SetXASRHotwords   func(bool)
+	DownloadXASR      func(tier string)
+	CancelXASR        func()
+	DeleteXASR        func(tier string)
 	PutAppProfile     func(learning.AppProfile)
 	ToggleAppProfile  func(appID string, enabled bool)
 	DeleteAppProfile  func(appID string)
@@ -406,12 +420,39 @@ func (v *View) topBar(c *ui.Context) {
 	})
 }
 
+func missingPermissions(s Snapshot) []permission.Name {
+	return s.Permissions.MissingFor(s.ASR.UsesAppleSpeech())
+}
+
+func xasrHeaderStatus(s Snapshot) (string, modelState) {
+	tier := xasr.NormalizeTier(s.ASR.Model)
+	if s.XASRDownload.ActiveTier == tier {
+		if s.XASRDownload.Phase == "extracting" {
+			return "正在解压 X-ASR 模型", modelPreparing
+		}
+		return fmt.Sprintf("正在下载 X-ASR · %.0f%%", s.XASRDownload.Progress*100), modelPreparing
+	}
+	if s.XASREngine.LoadingTier == tier {
+		return "正在加载 X-ASR 离线模型", modelPreparing
+	}
+	if s.XASREngine.LoadedTier == tier {
+		return "X-ASR 离线模型已就绪", modelReady
+	}
+	if st, ok := s.XASRDownload.Tiers[tier]; ok && st.Installed {
+		if s.XASREngine.Error != "" {
+			return "X-ASR 模型加载失败", modelFailed
+		}
+		return "X-ASR 离线模型已就绪", modelReady
+	}
+	return "X-ASR 模型待下载", modelFailed
+}
+
 // headerStatusPill summarizes operational readiness in plain Chinese and jumps
 // straight to the right page when clicked.
 func (v *View) headerStatusPill(c *ui.Context) {
 	pal := palOf(c)
 	s := v.Snapshot
-	missing := len(s.Permissions.Missing())
+	missing := len(missingPermissions(s))
 	live, working := isLive(s.Phase), isWorking(s.Phase)
 
 	var (
@@ -442,6 +483,10 @@ func (v *View) headerStatusPill(c *ui.Context) {
 		target = func() { v.Page = PermissionsPage }
 	case s.ASR.Online():
 		dot, text = pal.green, "在线识别 · "+s.ASR.Provider()
+	case s.ASR.IsXASR():
+		lbl, st := xasrHeaderStatus(s)
+		text = lbl
+		dot = pick(st == modelReady, pal.green, pick(st == modelFailed, pal.orange, pal.blue))
 	default:
 		lbl, st := modelStatus(s.Model)
 		text = lbl
@@ -578,7 +623,7 @@ func (v *View) headerNotice(c *ui.Context) {
 func (v *View) floatingDock(c *ui.Context) {
 	pal := palOf(c)
 	s := v.Snapshot
-	needsAttention := len(s.Permissions.Missing()) > 0 || firmware.NeedsUpdate(s.Firmware, s.BundledFirmware)
+	needsAttention := len(missingPermissions(s)) > 0 || firmware.NeedsUpdate(s.Firmware, s.BundledFirmware)
 
 	ui.Box(c).Absolute().Bottom(0).Left(0).Right(0).Height(92).PassThrough().Material(glass.ScrollEdge{Bottom: true})
 	ui.Row(c.Key("dock")).Attach(ui.AnchorBottom, ui.AnchorBottom).Bottom(18).Height(58).Padding(6).Gap(6).
@@ -714,7 +759,7 @@ func (v *View) settings(c *ui.Context) {
 		fwBadge = "更新"
 	}
 	permBadge := ""
-	if missing := len(s.Permissions.Missing()); missing > 0 {
+	if missing := len(missingPermissions(s)); missing > 0 {
 		permBadge = fmt.Sprint(missing)
 	}
 
@@ -874,6 +919,12 @@ func (v *View) recognitionCard(c *ui.Context) {
 			})
 			v.asrSelect(c)
 		})
+		if v.ASR.IsXASR() {
+			if models := asrModels(v.ASR.Engine); models != nil {
+				v.asrModelRow(c, models)
+			}
+			v.xasrFields(c)
+		}
 		if v.ASR.Online() {
 			if models := asrModels(v.ASR.Engine); models != nil {
 				v.asrModelRow(c, models)
@@ -1463,20 +1514,27 @@ func (v *View) asrSelect(c *ui.Context) {
 	}
 }
 
-// asrEngines are the entries of the engine drop-down: one per provider, in
-// the order of asr.Choices. The models of a provider share its API key, so
-// they are chosen in its card rather than listed as separate engines.
+// asrEngines are the entries of the engine drop-down: one per provider, with
+// local engines first followed by online providers. The models of a provider
+// share its card rather than being listed as separate engines.
 func asrEngines() []asr.Choice {
-	var out []asr.Choice
-	for _, ch := range asr.Choices {
-		if i := slices.IndexFunc(out, func(o asr.Choice) bool { return o.ID == ch.Config.Engine }); i >= 0 {
-			out[i].Label = ch.Config.Provider()
-			continue
+	var local, online []asr.Choice
+	add := func(list *[]asr.Choice, ch asr.Choice) {
+		if i := slices.IndexFunc(*list, func(o asr.Choice) bool { return o.ID == ch.Config.Engine }); i >= 0 {
+			(*list)[i].Label = ch.Config.Provider()
+			return
 		}
 		ch.ID = ch.Config.Engine
-		out = append(out, ch)
+		*list = append(*list, ch)
 	}
-	return out
+	for _, ch := range asr.Choices {
+		if ch.Config.Online() {
+			add(&online, ch)
+		} else {
+			add(&local, ch)
+		}
+	}
+	return append(local, online...)
 }
 
 // asrModels are the choices of engine when it offers more than one.
@@ -1508,6 +1566,9 @@ func (v *View) asrModelRow(c *ui.Context, models []asr.Choice) {
 		label(c, "模型")
 		if segmented(c, "asr-model-seg", &i, labels) {
 			v.chooseASR(models[i].Config)
+			if !v.ASR.Online() && v.Actions.ConfigureASR != nil {
+				v.Actions.ConfigureASR(v.ASR, "")
+			}
 		}
 	})
 }

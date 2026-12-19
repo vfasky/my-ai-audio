@@ -43,13 +43,19 @@ async function bundle(path, binary = "compatible", declared = minimum) {
 </dict></plist>\n`);
 }
 
-async function check({ main = "compatible", helper = "compatible", declared = minimum, helperMinimum = minimum, missingHelper = false } = {}) {
+async function check({ main = "compatible", helper = "compatible", dylib = null, declared = minimum, helperMinimum = minimum, missingHelper = false } = {}) {
   const dir = await mkdtemp(join(fixtures, "case-"));
   const app = join(dir, "probe.app");
   await bundle(app, main, declared);
   for (const name of ["BluetoothHelper", "SpeechBridge", "FirmwareHelper"]) {
     if (missingHelper && name === "FirmwareHelper") continue;
     await bundle(join(app, "Contents/Resources/native", `${name}.app`), helper, helperMinimum);
+  }
+  if (dylib) {
+    await mkdir(join(app, "Contents/Resources/sherpa"), { recursive: true });
+    for (const name of ["libsherpa-onnx-c-api.dylib", "libonnxruntime.dylib"]) {
+      await copyFile(join(fixtures, dylib), join(app, "Contents/Resources/sherpa", name));
+    }
   }
   const result = Bun.spawnSync(["bash", join(root, "scripts/verify-macos-compatibility.sh"), app], { stdout: "pipe", stderr: "pipe" });
   return { code: result.exitCode, output: result.stdout.toString() + result.stderr.toString() };
@@ -96,4 +102,10 @@ test("rejects helpers declaring a newer minimum even when their binary is compat
 test("fails closed for a missing helper or malformed system version", async () => {
   expect((await check({ missingHelper: true })).code).not.toBe(0);
   expect((await check({ declared: "unknown" })).code).not.toBe(0);
+});
+
+test("validates bundled sherpa runtime dylibs when present", async () => {
+  expect((await check({ dylib: "compatible" })).code).toBe(0);
+  expect((await check({ dylib: "too-new" })).code).not.toBe(0);
+  expect((await check({ dylib: "intel" })).code).not.toBe(0);
 });

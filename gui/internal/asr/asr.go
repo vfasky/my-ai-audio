@@ -11,14 +11,23 @@ import (
 	"time"
 )
 
-// Engines: Apple SpeechAnalyzer, Alipay MaaS, Alibaba Cloud Omni Realtime,
-// Volcengine Doubao, or an OpenAI-compatible transcription API.
+// Engines: Apple SpeechAnalyzer, local offline X-ASR (sherpa-onnx), Alipay MaaS,
+// Alibaba Cloud Omni Realtime, Volcengine Doubao, or an OpenAI-compatible
+// transcription API.
 const (
 	EngineLocal  = "local"
+	EngineXASR   = "x-asr"
 	EngineAlipay = "alipay"
 	EngineOmni   = "aliyun-omni"
 	EngineDoubao = "doubao"
 	EngineOpenAI = "openai"
+)
+
+// Supported local offline X-ASR streaming chunk models.
+const (
+	XASRModel960     = "chunk-960ms"
+	XASRModel480     = "chunk-480ms"
+	DefaultXASRModel = XASRModel960
 )
 
 const defaultOmniModel = "qwen3.8-omni-flash-realtime"
@@ -89,6 +98,17 @@ func (c Config) Online() bool {
 	return c.Engine == EngineAlipay || c.Engine == EngineOmni || c.Engine == EngineDoubao || c.Engine == EngineOpenAI
 }
 
+// IsXASR reports whether c uses the local offline X-ASR engine.
+func (c Config) IsXASR() bool {
+	return c.Engine == EngineXASR
+}
+
+// UsesAppleSpeech reports whether c relies on macOS SpeechAnalyzer (and thus
+// requires the system Speech Recognition TCC grant).
+func (c Config) UsesAppleSpeech() bool {
+	return Normalize(c).Engine == EngineLocal
+}
+
 // Streaming reports whether c recognizes the audio while it arrives; the
 // other online models recognize the whole recording once it ends.
 func (c Config) Streaming() bool {
@@ -151,11 +171,16 @@ var Choices = []Choice{
 	{"doubao/" + doubaoSeedDuration, "豆包 · 流式语音识别 2.0（小时版）", Config{Engine: EngineDoubao, Model: doubaoSeedDuration}},
 	{"doubao/" + doubaoSeedConcurrent, "豆包 · 流式语音识别 2.0（并发版）", Config{Engine: EngineDoubao, Model: doubaoSeedConcurrent}},
 	{"openai", "OpenAI 兼容接口（非流式）", Config{Engine: EngineOpenAI}},
+	{"x-asr/" + XASRModel960, "X-ASR 本地离线 · 960ms（均衡推荐）", Config{Engine: EngineXASR, Model: XASRModel960}},
+	{"x-asr/" + XASRModel480, "X-ASR 本地离线 · 480ms（低延迟）", Config{Engine: EngineXASR, Model: XASRModel480}},
 }
 
-// Normalize fills Omni defaults and maps unknown preset engines/models to
+// Normalize fills Omni/X-ASR defaults and maps unknown preset engines/models to
 // local. Custom Omni/OpenAI endpoints and model names are checked by Validate.
 func Normalize(c Config) Config {
+	if c.Engine == EngineXASR && strings.TrimSpace(c.Model) == "" {
+		c.Model = DefaultXASRModel
+	}
 	if c.Engine == EngineOmni {
 		c.Endpoint, c.Model = strings.TrimSpace(c.Endpoint), strings.TrimSpace(c.Model)
 		if c.Model == "" {
@@ -204,6 +229,8 @@ func KeyAccount(c Config) string {
 
 func (c Config) Provider() string {
 	switch c.Engine {
+	case EngineXASR:
+		return "X-ASR 本地离线（中英混说）"
 	case EngineOmni:
 		return "阿里云百炼"
 	case EngineDoubao:

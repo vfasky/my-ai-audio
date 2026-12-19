@@ -19,6 +19,7 @@ import (
 	"github.com/vfasky/my-ai-audio/gui/internal/permission"
 	"github.com/vfasky/my-ai-audio/gui/internal/refinement"
 	"github.com/vfasky/my-ai-audio/gui/internal/vocabulary"
+	"github.com/vfasky/my-ai-audio/gui/internal/xasr"
 )
 
 type intents struct {
@@ -507,7 +508,7 @@ func TestRecognitionKeepsKeysAcrossEngineSwitches(t *testing.T) {
 	for _, e := range asrEngines() {
 		labels = append(labels, e.Label)
 	}
-	if fmt.Sprint(labels) != "[Apple 本地（SpeechAnalyzer） 支付宝 MaaS 阿里云百炼 · Omni Realtime（WebSocket） 火山引擎豆包 OpenAI 兼容接口（非流式）]" {
+	if fmt.Sprint(labels) != "[Apple 本地（SpeechAnalyzer） X-ASR 本地离线（中英混说） 支付宝 MaaS 阿里云百炼 · Omni Realtime（WebSocket） 火山引擎豆包 OpenAI 兼容接口（非流式）]" {
 		t.Fatalf("providers %q", labels)
 	}
 	var rec intents
@@ -1204,5 +1205,106 @@ func TestVocabularyEditLearnAppStylesAndOnlineHotwordsControls(t *testing.T) {
 	}
 	if err := tt.Click("向在线识别发送个人高频热词"); err != nil || !slices.Equal(hotwordToggles, []bool{true}) {
 		t.Fatalf("toggle online hotwords: err=%v got=%v", err, hotwordToggles)
+	}
+}
+
+func TestXASRRecognitionCardAndPermissionExemption(t *testing.T) {
+	var rec intents
+	v := testView(&rec)
+	var (
+		downloaded []string
+		cancelled  int
+		deleted    []string
+		mirrors    []string
+		hwToggles  []bool
+	)
+	v.Actions.DownloadXASR = func(tier string) { downloaded = append(downloaded, tier) }
+	v.Actions.CancelXASR = func() { cancelled++ }
+	v.Actions.DeleteXASR = func(tier string) { deleted = append(deleted, tier) }
+	v.Actions.SetXASRMirror = func(m string) { mirrors = append(mirrors, m) }
+	v.Actions.SetXASRHotwords = func(on bool) { hwToggles = append(hwToggles, on) }
+
+	v.Snapshot.Permissions = permission.Set{
+		permission.Bluetooth:     permission.Granted,
+		permission.Speech:        permission.Denied,
+		permission.Accessibility: permission.Granted,
+	}
+	v.Snapshot.XASRMirror = xasr.MirrorAuto
+	v.Snapshot.XASRHotwords = true
+	v.Snapshot.XASRDownload = xasr.DownloadSnapshot{
+		Tiers: map[string]xasr.TierStatus{
+			xasr.Tier960: {Tier: xasr.Tier960, Installed: false},
+			xasr.Tier480: {Tier: xasr.Tier480, Installed: false},
+		},
+	}
+
+	v.openSettings(settingsAITab)
+	tt := newTester(v)
+
+	if !tt.HasText("还需 1 项授权") {
+		t.Fatalf("expected missing Speech grant warning under Apple local: %q", tt.Texts())
+	}
+
+	if err := tt.Click("选择识别引擎"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("X-ASR 本地离线（中英混说）"); err != nil {
+		t.Fatalf("choose X-ASR: %v", err)
+	}
+	v.Snapshot.ASR = v.ASR
+	tt.Frame()
+
+	if v.ASR.Engine != asr.EngineXASR || v.ASR.Model != asr.XASRModel960 {
+		t.Fatalf("unexpected drafted X-ASR config: %+v", v.ASR)
+	}
+	if tt.HasText("还需 1 项授权") || !tt.HasText("X-ASR 模型待下载") {
+		t.Fatalf("expected Speech exemption and pending download pill: %q", tt.Texts())
+	}
+
+	if err := tt.Click("选择模型下载镜像"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("ModelScope 魔搭（国内镜像 ~615 MB）"); err != nil || !slices.Equal(mirrors, []string{xasr.MirrorModelScope}) {
+		t.Fatalf("select ModelScope mirror: err=%v mirrors=%v", err, mirrors)
+	}
+	if err := tt.Click("下载模型"); err != nil || !slices.Equal(downloaded, []string{xasr.Tier960}) {
+		t.Fatalf("download click: err=%v downloaded=%v", err, downloaded)
+	}
+
+	v.Snapshot.XASRDownload.ActiveTier = xasr.Tier960
+	v.Snapshot.XASRDownload.Phase = "downloading"
+	v.Snapshot.XASRDownload.Progress = 0.42
+	v.Snapshot.XASRDownload.ActiveMirror = "ModelScope 魔搭"
+	tt.Frame()
+	if !tt.HasText("正在下载 X-ASR · 42%") {
+		t.Fatalf("missing download progress pill: %q", tt.Texts())
+	}
+	if err := tt.Click("取消下载"); err != nil || cancelled != 1 {
+		t.Fatalf("cancel download: err=%v cancelled=%d", err, cancelled)
+	}
+
+	v.Snapshot.XASRDownload.ActiveTier = ""
+	v.Snapshot.XASRDownload.Tiers[xasr.Tier960] = xasr.TierStatus{
+		Tier:       xasr.Tier960,
+		Installed:  true,
+		TotalBytes: 192 * 1024 * 1024,
+		Quantized:  true,
+	}
+	v.Snapshot.XASREngine = xasr.EngineStatus{LoadedTier: xasr.Tier960}
+	tt.Frame()
+	if !tt.HasText("常驻就绪") || !tt.HasText("X-ASR 离线模型已就绪") {
+		t.Fatalf("missing resident ready state: %q", tt.Texts())
+	}
+	if err := tt.Click("开启 X-ASR 本地动态热词增强"); err != nil || !slices.Equal(hwToggles, []bool{false}) {
+		t.Fatalf("toggle X-ASR hotwords: err=%v got=%v", err, hwToggles)
+	}
+	if err := tt.Click("删除模型"); err != nil || !slices.Equal(deleted, []string{xasr.Tier960}) {
+		t.Fatalf("delete model: err=%v deleted=%v", err, deleted)
+	}
+
+	v.settingsTab = settingsPermTab
+	tt.Frame()
+	if !tt.HasText("全部就绪 · 2 / 2") {
+		t.Fatalf("expected 2/2 required permissions ready on Permissions tab: %q", tt.Texts())
 	}
 }

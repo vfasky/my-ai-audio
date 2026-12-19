@@ -44,20 +44,34 @@ func Parse(name, state string) (Name, State, bool) {
 	return "", "", false
 }
 
-// Required reports whether a session cannot work as designed without the
-// grant. Automation is optional: without it insertion falls back to posting
-// Command-V, which Accessibility covers. Microphone is optional: only the
-// hotkey records with it.
+// Required reports whether a default Apple-speech session cannot work as
+// designed without the grant. Automation is optional: without it insertion
+// falls back to posting Command-V, which Accessibility covers. Microphone is
+// optional: only the hotkey records with it.
 func Required(n Name) bool { return n != Automation && n != Microphone }
+
+// RequiredFor reports whether n is required when needSpeech indicates whether
+// the active recognition engine uses macOS Speech.framework. Local X-ASR and
+// online engines run without the system Speech Recognition grant.
+func RequiredFor(n Name, needSpeech bool) bool {
+	if !needSpeech && n == Speech {
+		return false
+	}
+	return Required(n)
+}
 
 // Set holds the latest known state of every grant.
 type Set map[Name]State
 
-// Missing returns the required grants not yet granted, in onboarding order.
-func (s Set) Missing() []Name {
+// Missing returns the required grants not yet granted (assuming Apple Speech),
+// in onboarding order.
+func (s Set) Missing() []Name { return s.MissingFor(true) }
+
+// MissingFor returns the required grants not yet granted for the active engine.
+func (s Set) MissingFor(needSpeech bool) []Name {
 	var out []Name
 	for _, n := range Names {
-		if Required(n) && s[n] != Granted {
+		if RequiredFor(n, needSpeech) && s[n] != Granted {
 			out = append(out, n)
 		}
 	}

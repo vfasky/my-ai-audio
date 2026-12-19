@@ -69,6 +69,17 @@ is_staged_jieba_dir() (
     esac
   done
 )
+is_staged_sherpa_dir() (
+  [[ -d resources/sherpa && ! -L resources/sherpa ]] || return 1
+  shopt -s nullglob dotglob
+  for entry in resources/sherpa/*; do
+    [[ ! -L "$entry" && -f "$entry" ]] || return 1
+    case "${entry#resources/sherpa/}" in
+      libsherpa-onnx-c-api.dylib|libonnxruntime.dylib) ;;
+      *) return 1 ;;
+    esac
+  done
+)
 reclaim_stale_staging() {
   [[ -f "$staging_owner" && ! -L "$staging_owner" ]] || return 0
   local owner_pid=""
@@ -81,8 +92,12 @@ reclaim_stale_staging() {
   if [[ -e resources/jieba || -L resources/jieba ]]; then
     is_staged_jieba_dir || return 0
   fi
+  if [[ -e resources/sherpa || -L resources/sherpa ]]; then
+    is_staged_sherpa_dir || return 0
+  fi
   [[ ! -d firmware ]] || rm -r -- firmware
   [[ ! -d resources/jieba ]] || rm -r -- resources/jieba
+  [[ ! -d resources/sherpa ]] || rm -r -- resources/sherpa
   rm -f -- "$staging_owner"
 }
 reclaim_stale_staging
@@ -94,6 +109,10 @@ if [[ -e resources/jieba || -L resources/jieba ]]; then
   echo 'Remove the existing gui/resources/jieba staging directory before building.' >&2
   exit 1
 fi
+if [[ -e resources/sherpa || -L resources/sherpa ]]; then
+  echo 'Remove the existing gui/resources/sherpa staging directory before building.' >&2
+  exit 1
+fi
 native_staging=""
 debug_staging=""
 cleanup_staging() {
@@ -102,6 +121,9 @@ cleanup_staging() {
   fi
   if [[ -d resources/jieba && ! -L resources/jieba ]]; then
     rm -r -- resources/jieba
+  fi
+  if [[ -d resources/sherpa && ! -L resources/sherpa ]]; then
+    rm -r -- resources/sherpa
   fi
   rm -f -- "$staging_owner"
   if [[ -n "${native_staging:-}" && -d "$native_staging" ]]; then
@@ -123,6 +145,19 @@ jieba_module="$(go list -m -f '{{.Dir}}' github.com/yanyiwu/gojieba)"
 mkdir resources/jieba
 for dictionary in jieba.dict.utf8 hmm_model.utf8 user.dict.utf8 idf.utf8 stop_words.utf8; do
   install -m 0644 "$jieba_module/deps/cppjieba/dict/$dictionary" "resources/jieba/$dictionary"
+done
+# Stage the pinned arm64 sherpa-onnx C runtime for X-ASR offline recognition.
+# Strip upstream ad-hoc signatures so MyGo always re-signs nested Mach-O dylibs
+# with the app's own signing identity (preventing Team ID mismatches on dlopen).
+if [[ -n "${GOVOICE_SHERPA_LIB_DIR:-}" && -d "${GOVOICE_SHERPA_LIB_DIR}" ]]; then
+  sherpa_lib_dir="${GOVOICE_SHERPA_LIB_DIR}"
+else
+  sherpa_lib_dir="$(bash scripts/ensure-sherpa-runtime.sh --print-dir)"
+fi
+mkdir resources/sherpa
+for dylib in libsherpa-onnx-c-api.dylib libonnxruntime.dylib; do
+  install -m 0755 "$sherpa_lib_dir/$dylib" "resources/sherpa/$dylib"
+  codesign --remove-signature "resources/sherpa/$dylib" 2>/dev/null || true
 done
 "$bun_bin" scripts/package-firmware.mjs
 cargo build --manifest-path firmware-helper/Cargo.toml --release --locked --target aarch64-apple-darwin

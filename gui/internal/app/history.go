@@ -121,7 +121,7 @@ func (a *application) beginHistory(id uint32) {
 		source = "hotkey"
 	}
 	engine := "Apple 本地"
-	if a.config.ASR.Online() {
+	if !a.config.ASR.UsesAppleSpeech() {
 		engine = asr.ChoiceOf(a.config.ASR).Label
 	}
 	h.run = h.store.Begin(time.Now(), source, engine)

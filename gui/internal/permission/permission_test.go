@@ -29,6 +29,11 @@ func TestMissingIsOrderedAndSkipsOptionalAutomation(t *testing.T) {
 	if Required(Microphone) {
 		t.Fatal("microphone is only for the hotkey")
 	}
+	s[Speech] = Denied
+	s[Accessibility] = Granted
+	if len(s.MissingFor(false)) != 0 {
+		t.Fatalf("Speech should be optional when engine does not use Apple Speech: %v", s.MissingFor(false))
+	}
 }
 
 func TestPromptsOnlyBeforeAnAnswer(t *testing.T) {

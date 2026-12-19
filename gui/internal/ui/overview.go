@@ -12,6 +12,7 @@ import (
 	"github.com/vfasky/my-ai-audio/gui/internal/history"
 	"github.com/vfasky/my-ai-audio/gui/internal/hotkey"
 	"github.com/vfasky/my-ai-audio/gui/internal/vocabulary"
+	"github.com/vfasky/my-ai-audio/gui/internal/xasr"
 )
 
 const (
@@ -307,6 +308,9 @@ func activeEngineTag(s Snapshot) string {
 	if s.ASR.Online() {
 		return s.ASR.Provider()
 	}
+	if s.ASR.IsXASR() {
+		return "X-ASR 本地离线"
+	}
 	return "Apple 本地"
 }
 
@@ -337,9 +341,26 @@ func (v *View) overview(c *ui.Context) {
 	})
 
 	// Contextual 1-click fix callouts (hidden when everything is healthy).
-	if missing := s.Permissions.Missing(); len(missing) > 0 {
+	if missing := missingPermissions(s); len(missing) > 0 {
 		v.permissionBanner(c, missing)
-	} else if _, model := modelStatus(s.Model); model == modelFailed && !s.SpeechActive && !s.ASR.Online() {
+	} else if s.ASR.IsXASR() && !s.SpeechActive && !s.XASRDownload.Tiers[xasr.NormalizeTier(s.ASR.Model)].Installed {
+		dl := s.XASRDownload
+		tier := xasr.NormalizeTier(s.ASR.Model)
+		ui.Row(c.Key("xasr-download-banner")).Padding(12, 14, 12, 16).Gap(12).Radius(18).
+			Background(pal.orangeSoft).Border(1, pal.peachBorder).Children(func() {
+			ui.Icon(c, iconDownload).Size(16, 16).TextColor(pal.orange)
+			msg := "已选择 X-ASR 本地离线识别，下载离线模型后即可开口使用（支持国内镜像加速）。"
+			btnLbl := "前往下载"
+			if dl.ActiveTier == tier {
+				msg = fmt.Sprintf("正在下载 X-ASR 离线模型（%.0f%%），下载完成后自动常驻就绪。", dl.Progress*100)
+				btnLbl = "查看进度"
+			}
+			ui.Text(c, msg).FontSize(13).TextColor(pal.warnText).Grow(1)
+			if smallPill(c, "goto-xasr-dl", btnLbl, pillPrimary, nil, false) {
+				v.openSettings(settingsAITab)
+			}
+		})
+	} else if _, model := modelStatus(s.Model); model == modelFailed && !s.SpeechActive && s.ASR.UsesAppleSpeech() {
 		ui.Row(c.Key("model-retry-banner")).Padding(12, 14, 12, 16).Gap(12).Radius(18).
 			Background(pal.orangeSoft).Border(1, pal.peachBorder).Children(func() {
 			ui.Icon(c, iconWarn).Size(16, 16).TextColor(pal.orange)

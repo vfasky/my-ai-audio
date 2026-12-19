@@ -23,6 +23,7 @@ import (
 	"github.com/vfasky/my-ai-audio/gui/internal/refinement"
 	appui "github.com/vfasky/my-ai-audio/gui/internal/ui"
 	"github.com/vfasky/my-ai-audio/gui/internal/vocabulary"
+	"github.com/vfasky/my-ai-audio/gui/internal/xasr"
 )
 
 func installReady() firmware.State {
@@ -391,6 +392,70 @@ func TestOnlineFailureEndsSessionWithReason(t *testing.T) {
 	a.effects(a.coordinator.Cancel("已取消"))
 	if a.online != nil {
 		t.Fatal("online session left open")
+	}
+}
+
+func idleXASRSession() *xasr.Session {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	eng := xasr.NewEngine(xasr.EngineOptions{})
+	return eng.StartSession(ctx, xasr.SessionOptions{})
+}
+
+func TestXASREventsAndSpeechPermissionExemption(t *testing.T) {
+	a := &application{
+		ctx:         context.Background(),
+		directory:   t.TempDir(),
+		permissions: permission.Set{},
+	}
+	a.config.ASR = asr.Config{Engine: asr.EngineXASR, Model: asr.XASRModel960}
+	a.applyASR()
+	a.loadHistory()
+	if a.coordinator.StartTimeout != 10*time.Second {
+		t.Fatalf("expected 10s start timeout for X-ASR, got %v", a.coordinator.StartTimeout)
+	}
+
+	a.onBluetooth(perm("bluetooth", "granted"))
+	a.onSpeech(perm("accessibility", "granted"))
+	a.onSpeech(perm("speech", "denied"))
+	if !a.onboarded || a.view.Page == appui.PermissionsPage {
+		t.Fatalf("onboarding blocked X-ASR for Speech permission: onboarded=%v page=%d", a.onboarded, a.view.Page)
+	}
+
+	_ = a.store.PutReplacement("", vocabulary.Replacement{From: "施玉宝", To: "私域宝"})
+	a.coordinator.Active, a.coordinator.Generation, a.coordinator.Phase = true, 11, "starting"
+	a.beginHistory(11)
+	a.xasrSession, a.xasrID = idleXASRSession(), 11
+
+	a.onXASR(11, xasr.Event{Type: "ready"})
+	if a.coordinator.Phase != "recording" {
+		t.Fatalf("phase %q", a.coordinator.Phase)
+	}
+	a.onSpeech(perm("speech", "denied"))
+	if !a.coordinator.Active {
+		t.Fatal("X-ASR session cancelled due to missing macOS Speech grant")
+	}
+	a.onXASR(11, xasr.Event{Type: "partial", Text: "打开施玉宝测试OpenAI"})
+	if a.coordinator.Partial != "打开私域宝测试OpenAI" {
+		t.Fatalf("partial %q", a.coordinator.Partial)
+	}
+	a.coordinator.Phase = "finalizing"
+	a.config.Refinement.Mode = "off"
+	a.onXASR(11, xasr.Event{Type: "final", Text: "打开施玉宝测试OpenAI。"})
+	if a.xasrSession != nil || a.coordinator.Original != "打开私域宝测试OpenAI。" || a.coordinator.Phase != "inserting" {
+		t.Fatalf("final: active=%v orig=%q phase=%q", a.xasrSession != nil, a.coordinator.Original, a.coordinator.Phase)
+	}
+	a.trackHistory()
+	entries := a.history.store.Recent("", 0)
+	if len(entries) != 1 || !strings.Contains(entries[0].Engine, "X-ASR") {
+		t.Fatalf("history entries: %+v", entries)
+	}
+
+	a.coordinator.Active, a.coordinator.Generation, a.coordinator.Phase = true, 12, "starting"
+	a.xasrSession, a.xasrID = idleXASRSession(), 12
+	a.onXASR(12, xasr.Event{Type: "error", Err: xasr.ErrModelNotInstalled})
+	if a.coordinator.Active || !strings.Contains(a.coordinator.Status, "尚未下载") {
+		t.Fatalf("missing model status: %q", a.coordinator.Status)
 	}
 }
 

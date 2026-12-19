@@ -4,5 +4,6 @@
 /macos/.build/
 /resources/native/
 /resources/jieba/
+/resources/sherpa/
 .DS_Store
 /.local/

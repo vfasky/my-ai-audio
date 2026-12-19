@@ -27,6 +27,7 @@ import (
 	appui "github.com/vfasky/my-ai-audio/gui/internal/ui"
 	"github.com/vfasky/my-ai-audio/gui/internal/vocabulary"
 	"github.com/vfasky/my-ai-audio/gui/internal/wordlists"
+	"github.com/vfasky/my-ai-audio/gui/internal/xasr"
 	"io"
 	"os"
 	"path/filepath"
@@ -53,6 +54,10 @@ type settings struct {
 	EditLearnOff bool `json:"edit_learn_off,omitempty"`
 	// OnlineHotwords opts into sending top personal vocabulary terms to online ASR.
 	OnlineHotwords bool `json:"online_hotwords,omitempty"`
+	// XASRMirror selects the X-ASR model download source ("auto" by default).
+	XASRMirror string `json:"xasr_mirror,omitempty"`
+	// XASRHotwordsOff disables local vocabulary hotword biasing in X-ASR.
+	XASRHotwordsOff bool `json:"xasr_hotwords_off,omitempty"`
 	// Appearance is "system", "light", or "dark".
 	Appearance string `json:"appearance,omitempty"`
 }
@@ -101,6 +106,14 @@ type application struct {
 	// chosen; SpeechBridge still inserts its text.
 	online   *asr.Session
 	onlineID uint32
+	// xasrEngine keeps the local offline X-ASR model resident in memory, and
+	// xasrSession streams audio for session xasrID when X-ASR is chosen.
+	xasrDownloader   *xasr.Downloader
+	xasrEngine       *xasr.Engine
+	xasrSession      *xasr.Session
+	xasrID           uint32
+	xasrDownloadSnap xasr.DownloadSnapshot
+	xasrEngineSnap   xasr.EngineStatus
 	// onboarded is set once the first complete permission report decided
 	// whether to open the permissions page.
 	onboarded bool
@@ -237,6 +250,13 @@ func Run(icon, logo, tray []byte) {
 			}
 		}
 		a.bindEscape(false)
+		a.closeXASR()
+		if a.xasrDownloader != nil {
+			a.xasrDownloader.Cancel()
+		}
+		if a.xasrEngine != nil {
+			a.xasrEngine.Unload("")
+		}
 		a.hotkeyLock.Release()
 		a.hotkeyLock = nil
 		cancel()
@@ -331,13 +351,17 @@ func (a *application) closeMain() {
 	a.syncDock()
 }
 
+func (a *application) missingRequiredPermissions() []permission.Name {
+	return a.permissions.MissingFor(a.config.ASR.UsesAppleSpeech())
+}
+
 func (a *application) showMain() {
 	w := a.mainWin()
 	if w == nil {
 		return
 	}
 	a.readLoginItemAsync()
-	if len(a.permissions.Missing()) > 0 || (hotkey.Enabled(a.config.Hotkey) && a.permissions[permission.Microphone] != permission.Granted) {
+	if len(a.missingRequiredPermissions()) > 0 || (hotkey.Enabled(a.config.Hotkey) && a.permissions[permission.Microphone] != permission.Granted) {
 		a.queryPermissions()
 	}
 	setDockVisible(true)
@@ -554,9 +578,11 @@ func (a *application) initialize() {
 	}
 	a.loadHistory()
 	a.config.ASR = asr.Normalize(a.config.ASR)
+	a.config.XASRMirror = xasr.NormalizeMirror(a.config.XASRMirror)
 	a.config.Jev = jev.Normalize(a.config.Jev)
 	a.config.Hotkey = hotkey.Normalize(a.config.Hotkey)
 	a.config.Appearance = appui.NormalizeAppearance(a.config.Appearance)
+	a.initXASR()
 	a.applyAppearance()
 	a.applyASR()
 	a.readLoginItemAsync()
@@ -615,9 +641,16 @@ func (a *application) initialize() {
 			a.effects(a.coordinator.Commit())
 		},
 		Warmup: func() {
-			if !a.coordinator.Active {
-				a.sendSpeech(map[string]any{"type": "warmup"})
+			if a.coordinator.Active {
+				return
 			}
+			if a.config.ASR.IsXASR() {
+				if a.xasrEngine != nil {
+					a.xasrEngine.PreloadAsync(a.config.ASR.Model)
+				}
+				return
+			}
+			a.sendSpeech(map[string]any{"type": "warmup"})
 		},
 		RequestPermission: a.requestPermission,
 		OpenSettings: func(n permission.Name) {
@@ -661,6 +694,23 @@ func (a *application) initialize() {
 			a.saveSettings()
 			a.refresh()
 		},
+		SetXASRMirror: func(mirror string) {
+			a.config.XASRMirror = xasr.NormalizeMirror(mirror)
+			a.saveSettings()
+			a.refresh()
+		},
+		SetXASRHotwords: func(on bool) {
+			a.config.XASRHotwordsOff = !on
+			a.saveSettings()
+			a.refresh()
+		},
+		DownloadXASR: a.downloadXASR,
+		CancelXASR: func() {
+			if a.xasrDownloader != nil {
+				a.xasrDownloader.Cancel()
+			}
+		},
+		DeleteXASR: a.deleteXASRModel,
 		PutAppProfile: func(p learning.AppProfile) {
 			if err := a.learning.PutAppProfile(p); err != nil {
 				a.setStatus("应用文风规则无效，未保存")
@@ -935,6 +985,10 @@ func (a *application) syncSession() {
 	s.Learn = !a.config.LearnOff
 	s.EditLearn = !a.config.EditLearnOff
 	s.OnlineHotwords = a.config.OnlineHotwords
+	s.XASRMirror = xasr.NormalizeMirror(a.config.XASRMirror)
+	s.XASRHotwords = !a.config.XASRHotwordsOff
+	s.XASRDownload = a.xasrDownloadSnap
+	s.XASREngine = a.xasrEngineSnap
 	s.CanCommit = c.CanCommit()
 	s.Limit, s.Limited = c.LimitDuration(), c.Limited
 	if c.Status != a.lastCoordStatus {
@@ -1242,7 +1296,9 @@ func (a *application) startNative() {
 				a.sendBluetooth(map[string]any{"type": "set-preferred-device", "deviceId": a.config.Peripheral})
 			}
 			if sp != nil {
-				a.sendSpeech(map[string]any{"type": "warmup"})
+				if a.config.ASR.UsesAppleSpeech() {
+					a.sendSpeech(map[string]any{"type": "warmup"})
+				}
 				a.applyHotkey()
 				a.applyEditObservation()
 			}
@@ -1276,7 +1332,7 @@ func (a *application) maintenanceLoop() {
 				if a.view.Snapshot.LoginApproval || (visible && a.view.PollsLogin()) {
 					a.readLoginItemAsync()
 				}
-				reqMissing := !a.onboarded || len(a.permissions.Missing()) > 0
+				reqMissing := !a.onboarded || len(a.missingRequiredPermissions()) > 0
 				optVisible := visible && a.view.PollsPermissions() &&
 					(a.permissions[permission.Automation] != permission.Granted ||
 						(hotkey.Enabled(a.config.Hotkey) && a.permissions[permission.Microphone] != permission.Granted))
@@ -1546,8 +1602,8 @@ func (a *application) onPermission(e bridge.Event) {
 	if !had || prev != st {
 		a.mark(paintCatalog)
 	}
-	// Online recognition does not need the Speech grant.
-	if n == permission.Speech && st != permission.Granted && a.coordinator.Active && a.online == nil {
+	// Online and X-ASR recognition do not need the macOS Speech grant.
+	if n == permission.Speech && st != permission.Granted && a.coordinator.Active && a.online == nil && a.xasrSession == nil && a.config.ASR.UsesAppleSpeech() {
 		a.effects(a.coordinator.Cancel("语音识别未授权：请到“权限”页授权后重试"))
 	}
 	if n == permission.Microphone && (st == permission.Denied || st == permission.Restricted) && a.coordinator.Active && a.coordinator.Mic {
@@ -1562,7 +1618,7 @@ func (a *application) onPermission(e bridge.Event) {
 		}
 	}
 	a.onboarded = true
-	if len(a.permissions.Missing()) > 0 && !a.installState.Busy() {
+	if len(a.missingRequiredPermissions()) > 0 && !a.installState.Busy() {
 		a.view.Page = appui.PermissionsPage
 		// Started at login without its window: the user must see what is missing.
 		if a.atLogin {
@@ -1900,6 +1956,8 @@ func (a *application) effects(effects []device.Effect) {
 			}
 			if a.config.ASR.Online() {
 				a.startOnline(e.ID, prewarmFlag)
+			} else if a.config.ASR.IsXASR() {
+				a.startXASR(e.ID, prewarmFlag)
 			} else {
 				cmd := map[string]any{"type": "start", "sessionId": e.ID, "terms": a.terms}
 				if prewarmFlag != "" {
@@ -1910,18 +1968,23 @@ func (a *application) effects(effects []device.Effect) {
 		case "pcm":
 			if a.online != nil && a.onlineID == e.ID {
 				a.online.PCM(e.PCM)
+			} else if a.xasrSession != nil && a.xasrID == e.ID {
+				a.xasrSession.PCM(e.PCM)
 			} else {
 				a.sendLocalPCM(e.ID, e.Sequence, e.PCM)
 			}
 		case "finish":
 			if a.online != nil && a.onlineID == e.ID {
 				a.online.Finish()
+			} else if a.xasrSession != nil && a.xasrID == e.ID {
+				a.xasrSession.Finish()
 			} else {
 				a.sendSpeech(map[string]any{"type": "finish", "sessionId": e.ID, "text": e.Text})
 			}
 		case "cancel":
 			a.noteCancel(e.ID)
 			a.closeOnline()
+			a.closeXASR()
 			if a.refineCancel != nil {
 				a.refineCancel()
 				a.refineCancel = nil
@@ -2194,6 +2257,8 @@ func (a *application) applyASR() {
 	a.coordinator.StartTimeout = 0
 	if a.config.ASR.Online() {
 		a.coordinator.StartTimeout = asr.StartTimeout + 500*time.Millisecond
+	} else if a.config.ASR.IsXASR() {
+		a.coordinator.StartTimeout = 10 * time.Second
 	}
 }
 
@@ -2296,10 +2361,35 @@ func (a *application) configureASR(c asr.Config, key string) {
 		return
 	}
 	if !c.Online() {
-		msg, ok := asrSettingsMessage(c, false, nil)
-		a.setASRFeedback(c, msg, ok)
+		if c.IsXASR() {
+			if a.xasrDownloader != nil {
+				a.xasrDownloadSnap = a.xasrDownloader.Snapshot()
+			}
+			tier := xasr.NormalizeTier(c.Model)
+			if a.xasrDownloadSnap.Tiers[tier].Installed {
+				if a.xasrEngine != nil {
+					a.xasrEngine.PreloadAsync(tier)
+				}
+				msg, ok := asrSettingsMessage(c, false, nil)
+				a.setASRFeedback(c, msg, ok)
+			} else {
+				a.setASRFeedback(c, "已切换为 "+asr.ChoiceOf(c).Label+"，请点击“下载模型”完成首次准备。", true)
+			}
+		} else {
+			if a.xasrEngine != nil {
+				a.xasrEngine.Unload("")
+			}
+			if a.speech != nil && c.UsesAppleSpeech() {
+				a.sendSpeech(map[string]any{"type": "warmup"})
+			}
+			msg, ok := asrSettingsMessage(c, false, nil)
+			a.setASRFeedback(c, msg, ok)
+		}
 		a.refresh()
 		return
+	}
+	if a.xasrEngine != nil {
+		a.xasrEngine.Unload("")
 	}
 	go func() {
 		ctx := ctxOrBackground(a.ctx)

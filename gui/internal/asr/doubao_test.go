@@ -260,8 +260,17 @@ func TestParseDoubao(t *testing.T) {
 }
 
 func TestDoubaoConfigAndCredentialIsolation(t *testing.T) {
-	if len(Choices) != 8 {
+	if len(Choices) != 10 {
 		t.Fatalf("choices: %d", len(Choices))
+	}
+	for _, ch := range Choices[8:10] {
+		c := ch.Config
+		if !c.IsXASR() || c.Online() || c.UsesAppleSpeech() || Normalize(c) != c || ChoiceOf(c).ID != ch.ID {
+			t.Errorf("x-asr choice %s: %+v", ch.ID, c)
+		}
+	}
+	if Normalize(Config{Engine: EngineXASR}).Model != DefaultXASRModel || Normalize(Config{Engine: EngineXASR, Model: "bad"}) != Choices[0].Config {
+		t.Fatal("x-asr normalization")
 	}
 	for _, ch := range Choices[5:7] {
 		c := ch.Config

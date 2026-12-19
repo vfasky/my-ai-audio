@@ -46,10 +46,11 @@ func (v *View) permissionBanner(c *ui.Context, missing []permission.Name) {
 func (v *View) permissions(c *ui.Context) {
 	pal := palOf(c)
 	s := v.Snapshot.Permissions
-	missing := s.Missing()
+	needSpeech := v.Snapshot.ASR.UsesAppleSpeech()
+	missing := s.MissingFor(needSpeech)
 	required := 0
 	for _, n := range permission.Names {
-		if permission.Required(n) {
+		if permission.RequiredFor(n, needSpeech) {
 			required++
 		}
 	}
@@ -80,14 +81,14 @@ func (v *View) permissions(c *ui.Context) {
 	})
 	group(c, "required", "必需权限", nil, func() {
 		for _, n := range permission.Names {
-			if permission.Required(n) {
+			if permission.RequiredFor(n, needSpeech) {
 				v.permissionRow(c, n, s[n])
 			}
 		}
 	})
 	group(c, "optional", "可选增强", nil, func() {
 		for _, n := range permission.Names {
-			if !permission.Required(n) {
+			if !permission.RequiredFor(n, needSpeech) {
 				v.permissionRow(c, n, s[n])
 			}
 		}
@@ -116,7 +117,11 @@ func (v *View) permissionRow(c *ui.Context, n permission.Name, st permission.Sta
 		pastelBadge(c, permissionIcons[n], bgIcon, fgIcon)
 		ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
 			ui.Text(c, permission.Title(n)).FontSize(14).FontWeight(550).SingleLine()
-			ui.Text(c, permission.Purpose(n)).FontSize(12).TextColor(pal.muted).LineHeight(1.4)
+			purpose := permission.Purpose(n)
+			if n == permission.Speech && !v.Snapshot.ASR.UsesAppleSpeech() {
+				purpose = "可选。仅在使用 Apple 本地（SpeechAnalyzer）识别时需要；当前所选识别引擎不依赖此权限。"
+			}
+			ui.Text(c, purpose).FontSize(12).TextColor(pal.muted).LineHeight(1.4)
 			if n == permission.Accessibility && st != permission.Granted {
 				// macOS keeps the old grant after a re-signed build but refuses it.
 				ui.Text(c, "已打开仍显示未授权：在列表中移除伊言后重新授权。").

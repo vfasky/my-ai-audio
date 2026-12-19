@@ -6,6 +6,15 @@
 
 Each `## <version>` section is the release note of one signed `go-voice` release. `scripts/release.sh` requires the section in both language files; the Simplified Chinese section is signed into the update manifest and shown in the in-app update window, because the app interface is Chinese. Write user-visible changes only and keep both sections aligned. See [updates and releases](updates.md).
 
+## 0.12.0
+
+- Add an optional `X-ASR` local offline bilingual (Chinese-English) streaming speech recognition engine (`X-ASR-zh-en` Zipformer2 transducer via the bundled arm64 `sherpa-onnx` v2.0.4 C runtime), keeping Apple `SpeechAnalyzer` as the factory default so the installer and updates stay lightweight.
+- On-demand model manager under Settings › AI Engines › Speech Recognition: choose between the recommended `960ms` balanced tier (higher bilingual punctuation and English casing accuracy) and the `480ms` low-latency tier, with China mirror selection and automatic fallback (official ~130 MB INT8 quantized archive, ModelScope, HF-Mirror, and Hugging Face with HTTP Range resume) cached under `~/Library/Application Support/MyGo-GoVoice/models/x-asr/` across updates.
+- Keep the downloaded X-ASR model resident in memory for zero cold-start latency across dictation sessions, inject up to 30 per-application personal-vocabulary terms per session via local BPE contextual hotword biasing (never sent over the network), and rotate streams on natural silence pauses for 30-minute continuous dictation.
+- Skip the macOS Speech Recognition TCC permission gate while `X-ASR` is selected, since transcription runs entirely inside the app process.
+
+Install the Apple Silicon DMG on macOS 26 or later, or choose Check for Updates… in an installed release. Bundled firmware remains 0.3.1. Build and setup instructions are in the [application guide](https://github.com/vfasky/my-ai-audio/blob/go-voice-v0.12.0/gui/README.md). Go/CGO, Swift, Bun, and Rust host tests pass; live X-ASR dictation accuracy with physical badge audio, live China mirror download throughput across user networks, and an update from 0.11.0 remain unverified on a physical Mac.
+
 ## 0.11.0
 
 - Adaptive input-habit learning across three layers: (1) Rime-style logical-tick frecency and per-application vocabulary ranking, phrase-level polyphone disambiguation, weighted Mandarin phonetic distance, SymSpell fuzzy lookup, and Chinese-to-English transliteration recall beyond Top 100 hints; (2) an optional 10-second single-element Accessibility post-insertion edit observer (`AXObserver`) that learns corrected proper nouns with capsule Undo and promotes recurring error pairs into fixed replacement rules; and (3) per-application edit-example retrieval (Okapi BM25), user-editable per-application style preferences under Vocabulary › App Styles, plus an opt-in dynamic hotword switch (off by default) for supported online recognizers.

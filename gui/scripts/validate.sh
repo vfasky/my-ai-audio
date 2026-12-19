@@ -13,6 +13,7 @@ if [[ -n "$(gofmt -l main.go internal)" ]]; then
 fi
 swift build --package-path macos -c debug
 swift test --package-path macos
+bash scripts/ensure-sherpa-runtime.sh
 go test ./...
 go vet ./...
 ./scripts/build.sh
@@ -38,5 +39,11 @@ app_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$app/Contents/Info.
 [[ "$app_name" == go-voice-debug ]]
 main_executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
 lipo -verify_arch arm64 "$app/Contents/MacOS/$main_executable"
+for dylib in libsherpa-onnx-c-api.dylib libonnxruntime.dylib; do
+  test -f "$app/Contents/Resources/sherpa/$dylib"
+  lipo -verify_arch arm64 "$app/Contents/Resources/sherpa/$dylib"
+  codesign --verify --strict "$app/Contents/Resources/sherpa/$dylib"
+done
 codesign --verify --deep --strict "$app"
 test ! -e firmware
+test ! -e resources/sherpa

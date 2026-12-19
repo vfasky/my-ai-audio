@@ -44,6 +44,21 @@ check_bundle() {
     "${bundle##*/}" "$minos" "$declared" "$minimum"
 }
 
+check_dylib() {
+  local dylib="$1" max_version="$2" details platform minos
+  [[ -f "$dylib" ]] || fail "$dylib is missing."
+  lipo -verify_arch arm64 "$dylib" || fail "$dylib has no arm64 slice."
+  details="$(xcrun vtool -arch arm64 -show-build "$dylib")"
+  platform="$(awk '$1 == "platform" {print $2}' <<< "$details")"
+  minos="$(awk '$1 == "minos" {print $2}' <<< "$details")"
+  [[ "$platform" == MACOS ]] || fail "$dylib has no unique macOS build version."
+  valid_version "$minos" || fail "$dylib has no valid Mach-O minimum system version."
+  version_at_most "$minos" "$max_version" ||
+    fail "$dylib requires macOS $minos, above the declared $max_version."
+  printf 'macOS dylib compatibility: %s arm64, binary %s, supported %s\n' \
+    "${dylib##*/}" "$minos" "$max_version"
+}
+
 # The outer app must advertise the same supported baseline as the build config.
 outer_minimum="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")"
 valid_version "$outer_minimum" || fail "Invalid application minimum: $outer_minimum"
@@ -53,3 +68,8 @@ check_bundle "$app"
 for helper in BluetoothHelper SpeechBridge FirmwareHelper; do
   check_bundle "$app/Contents/Resources/native/$helper.app"
 done
+if [[ -d "$app/Contents/Resources/sherpa" ]]; then
+  for dylib in libsherpa-onnx-c-api.dylib libonnxruntime.dylib; do
+    check_dylib "$app/Contents/Resources/sherpa/$dylib" "$outer_minimum"
+  done
+fi
