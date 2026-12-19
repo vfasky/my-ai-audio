@@ -11,9 +11,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
 
 // A minimal RFC 6455 client: enough for one duplex task over HTTP/1.1, with
@@ -30,12 +32,20 @@ const (
 	maxMessage = 1 << 20
 )
 
-// transport makes the upgrade request; HTTP/2 cannot upgrade, so it offers
-// HTTP/1.1 only. Tests replace it.
-var transport http.RoundTripper = &http.Transport{
-	Proxy:           http.ProxyFromEnvironment,
-	TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}},
+// defaultWSTransport makes the upgrade request; HTTP/2 cannot upgrade, so it
+// offers HTTP/1.1 only.
+var defaultWSTransport = &http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}},
+	TLSHandshakeTimeout:   10 * time.Second,
+	IdleConnTimeout:       90 * time.Second,
+	ExpectContinueTimeout: 1 * time.Second,
 }
+
+// transport makes WebSocket upgrades; tests replace it to intercept network
+// requests in this package.
+var transport http.RoundTripper = defaultWSTransport
 
 type conn struct {
 	rw     io.ReadWriteCloser
@@ -117,31 +127,51 @@ func (c *conn) writeFrame(op byte, payload []byte, mask bool) error {
 
 // writeFrame writes one final frame; clients mask, servers do not.
 func writeFrame(w io.Writer, op byte, payload []byte, mask bool) error {
-	header := make([]byte, 2, 14)
-	header[0] = 0x80 | op
 	n := len(payload)
+	extra := 2
+	switch {
+	case n >= 126 && n <= 0xFFFF:
+		extra += 2
+	case n > 0xFFFF:
+		extra += 8
+	}
+	if mask {
+		extra += 4
+	}
+	frame := make([]byte, 2, extra+n)
+	frame[0] = 0x80 | op
 	switch {
 	case n < 126:
-		header[1] = byte(n)
+		frame[1] = byte(n)
 	case n <= 0xFFFF:
-		header[1] = 126
-		header = binary.BigEndian.AppendUint16(header, uint16(n))
+		frame[1] = 126
+		frame = binary.BigEndian.AppendUint16(frame, uint16(n))
 	default:
-		header[1] = 127
-		header = binary.BigEndian.AppendUint64(header, uint64(n))
+		frame[1] = 127
+		frame = binary.BigEndian.AppendUint64(frame, uint64(n))
 	}
-	body := payload
 	if mask {
-		header[1] |= 0x80
+		frame[1] |= 0x80
 		var key [4]byte
 		_, _ = rand.Read(key[:])
-		header = append(header, key[:]...)
-		body = make([]byte, n)
-		for i, b := range payload {
-			body[i] = b ^ key[i%4]
+		frame = append(frame, key[:]...)
+		hdrLen := len(frame)
+		frame = frame[:hdrLen+n]
+		dst := frame[hdrLen:]
+		k32 := binary.NativeEndian.Uint32(key[:])
+		k64 := uint64(k32)<<32 | uint64(k32)
+		i := 0
+		for ; i+8 <= n; i += 8 {
+			v := binary.NativeEndian.Uint64(payload[i:])
+			binary.NativeEndian.PutUint64(dst[i:], v^k64)
 		}
+		for ; i < n; i++ {
+			dst[i] = payload[i] ^ key[i&3]
+		}
+	} else {
+		frame = append(frame, payload...)
 	}
-	_, err := w.Write(append(header, body...))
+	_, err := w.Write(frame)
 	return err
 }
 

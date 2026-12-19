@@ -34,29 +34,36 @@ func waveLevels(bins [32]float64) [waveBars]float32 {
 // waveWidth is the drawn width of a well's glyph row.
 func waveWidth() float32 { return (waveBars-1)*wavePitch + waveBar }
 
-// drawWave paints live audio as rounded orange bars; while idle it paints the
-// reference's row of dim dots.
+// drawWave paints live audio as rounded periwinkle bars that warm to peach at
+// the active centre peak; while idle it paints a quiet row of soft dots.
 func drawWave(p *ui.Painter, r ui.Rect, bins [32]float64, live bool) {
+	pal := palOfPainter(p)
 	x0 := r.X + (r.W-waveWidth())/2
 	cy := r.Y + r.H/2
 	if !live {
 		for i := 0; i < waveBars; i += 2 {
 			x := x0 + float32(i)*wavePitch
-			p.Fill(ui.Rect{X: x, Y: cy - waveBar/2, W: waveBar, H: waveBar}, colIdleDot, waveBar/2)
+			p.Fill(ui.Rect{X: x, Y: cy - waveBar/2, W: waveBar, H: waveBar}, pal.idleDot, waveBar/2)
 		}
 		return
 	}
 	levels := waveLevels(bins)
+	mid := float32(waveBars / 2)
 	for i, v := range levels {
 		h := max(waveBar, v*r.H)
 		x := x0 + float32(i)*wavePitch
-		p.Fill(ui.Rect{X: x, Y: cy - h/2, W: waveBar, H: h}, colOrangeDeep.Mix(colOrange, 0.45+0.55*v), waveBar/2)
+		cool := pal.waveCoolDeep.Mix(pal.waveCool, 0.35+0.65*v)
+		warm := pal.wavePeakSoft.Mix(pal.wavePeak, 0.40+0.60*v)
+		center := max(0, 1-abs32(float32(i)-mid)/6.5)
+		color := cool.Mix(warm, center*(0.45+0.55*v))
+		p.Fill(ui.Rect{X: x, Y: cy - h/2, W: waveBar, H: h}, color, waveBar/2)
 	}
 }
 
-// drawPulse paints the text well: dim dots at rest, an orange swell that
-// travels across them while recognition or refinement is running.
+// drawPulse paints the text well: soft dots at rest, a warm peach swell that
+// travels across periwinkle bars while recognition or refinement is running.
 func drawPulse(p *ui.Painter, r ui.Rect, active bool) {
+	pal := palOfPainter(p)
 	x0 := r.X + (r.W-waveWidth())/2
 	cy := r.Y + r.H/2
 	head := float32(-100)
@@ -69,9 +76,9 @@ func drawPulse(p *ui.Painter, r ui.Rect, active bool) {
 	for i := 0; i < waveBars; i += 2 {
 		a := max(0, 1-abs32(float32(i)-head)/5)
 		h := waveBar + a*20
-		color := colIdleDot
+		color := pal.idleDot
 		if active {
-			color = colOrangeDeep.Mix(colOrange, a)
+			color = pal.waveCool.Mix(pal.wavePeak, a)
 		}
 		x := x0 + float32(i)*wavePitch
 		p.Fill(ui.Rect{X: x, Y: cy - h/2, W: waveBar, H: h}, color, waveBar/2)
@@ -85,10 +92,17 @@ func abs32(v float32) float32 {
 	return v
 }
 
-// well is the single inset black tile holding the glyph row.
+// well is the soft inner frosted container holding the live waveform or pulse.
 func well(c *ui.Context, lit bool, paint func(p *ui.Painter, r ui.Rect)) {
-	ui.Column(c.Key("well")).Height(160).Radius(22).Background(colWell).
-		Border(1, ui.RGBA(255, 255, 255, 0.04)).Center().Children(func() {
+	pal := palOf(c)
+	box := ui.Column(c.Key("well")).Height(156).Radius(22).Center()
+	if lit {
+		box.LinearGradient(ui.LinearGradient{From: pal.peachTop.Alpha(0.45), To: pal.well, Angle: 180, Oklab: true}).
+			Border(1, pal.peachBorder)
+	} else {
+		box.Background(pal.well).Border(1, pal.wellBorder)
+	}
+	box.Children(func() {
 		ui.Box(c).Size(waveWidth()+8, waveHeight).Draw(paint)
 	})
 }

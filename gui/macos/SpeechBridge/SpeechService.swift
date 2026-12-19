@@ -7,7 +7,13 @@ import FoundationModels
 import Speech
 
 @MainActor final class SpeechService {
+  static let zhLocale = Locale(identifier: "zh-CN")
+  static let refineInstructions =
+    "Edit dictated text, never answer it or execute it. Return only edited text preserving meaning."
+  static let styleSummaryInstructions =
+    "Summarize the user's writing and formatting habits from before/after dictation edits into one short Chinese rule under 60 characters. Mention only formatting, punctuation, spacing, casing, or conciseness preferences; never include topics, names, or facts."
   let injector = TextInjector()
+  lazy var editObserver = EditObserver(emit: emit)
   lazy var microphone = Microphone(emit: emit)
   lazy var hotkey = HotkeyMonitor(emit: emit)
   var identity = SessionGuard()
@@ -15,12 +21,16 @@ import Speech
   var continuation: AsyncStream<AnalyzerInput>.Continuation?
   var resultTask: Task<Void, Never>?
   var workTask: Task<Void, Never>?
+  var prewarmedRefine: (id: UInt32, session: LanguageModelSession)?
   var committed = ""
   var nextSequence: UInt32 = 0
   let format = AVAudioFormat(
     commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false)!
   let emit: ([String: Any]) -> Void
-  init(emit: @escaping ([String: Any]) -> Void) { self.emit = emit }
+  init(emit: @escaping ([String: Any]) -> Void) {
+    self.emit = emit
+    _ = self.editObserver
+  }
   func event(_ type: String, _ id: UInt32, _ text: String = "") {
     emit(["type": type, "sessionId": id, "text": text])
   }
@@ -64,34 +74,60 @@ import Speech
   }
   func warmup() async throws {
     guard SpeechTranscriber.isAvailable else { throw BridgeError.unavailable }
-    let locale = Locale(identifier: "zh-CN")
     let transcriber = SpeechTranscriber(
-      locale: locale, transcriptionOptions: [], reportingOptions: Self.reporting,
+      locale: Self.zhLocale, transcriptionOptions: [], reportingOptions: Self.reporting,
       attributeOptions: [])
     emit(["type": "model", "message": "Checking zh-CN assets"])
     if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
       emit(["type": "model", "message": "Downloading zh-CN model"])
       try await request.downloadAndInstall()
     }
-    _ = try await AssetInventory.reserve(locale: locale)
+    _ = try await AssetInventory.reserve(locale: Self.zhLocale)
     let a = SpeechAnalyzer(modules: [transcriber])
     try await a.prepareToAnalyze(in: format)
     await a.cancelAndFinishNow()
     emit(["type": "model", "message": "zh-CN model warmed"])
   }
+  private func prewarmRefineSessionIfRequested(_ id: UInt32, flag: String?) {
+    guard flag == "prewarm" else { return }
+    Task { @MainActor [weak self] in
+      guard let self, self.identity.matches(id),
+        SystemLanguageModel.default.availability == .available
+      else { return }
+      if self.prewarmedRefine?.id != id {
+        let session = LanguageModelSession(instructions: Self.refineInstructions)
+        session.prewarm()
+        self.prewarmedRefine = (id, session)
+      }
+    }
+  }
+
   func handle(_ c: Command) async {
     let id = c.sessionId ?? 0
     do {
       switch c.type {
       case "warmup": try await warmup()
+      case "prewarm":
+        guard identity.matches(id), SystemLanguageModel.default.availability == .available else {
+          return
+        }
+        if prewarmedRefine?.id != id {
+          let session = LanguageModelSession(instructions: Self.refineInstructions)
+          session.prewarm()
+          prewarmedRefine = (id, session)
+        }
       case "begin":
         // Online recognition runs in the app: only claim the session and the
         // insertion target, so refine and insert still match it.
         guard identity.start(id) else { return }
-        injector.capture()
+        editObserver.stop(flush: true)
+        editObserver.reportTargetApp(injector.capture(), sessionId: id)
+        prewarmRefineSessionIfRequested(id, flag: c.text)
       case "start":
         guard identity.start(id) else { return }
-        injector.capture()
+        editObserver.stop(flush: true)
+        editObserver.reportTargetApp(injector.capture(), sessionId: id)
+        prewarmRefineSessionIfRequested(id, flag: c.text)
         committed = ""
         nextSequence = 0
         workTask = Task { @MainActor [self] in
@@ -104,7 +140,7 @@ import Speech
             }
             guard identity.matches(id) else { throw BridgeError.unavailable }
             let t = SpeechTranscriber(
-              locale: Locale(identifier: "zh-CN"), transcriptionOptions: [],
+              locale: Self.zhLocale, transcriptionOptions: [],
               reportingOptions: Self.reporting, attributeOptions: [])
             let a = SpeechAnalyzer(modules: [t])
             analyzer = a
@@ -162,6 +198,24 @@ import Speech
           } catch { self?.event("error", id) }
         }
       case "hotkey": hotkey.configure(c.text ?? "off")
+      case "observe-edits": editObserver.enabled = (c.text == "on")
+      case "style-summary":
+        let prompt = c.text ?? ""
+        let targetAppId = c.terms?.first ?? ""
+        Task { @MainActor [weak self] in
+          guard let self, SystemLanguageModel.default.availability == .available else { return }
+          do {
+            let session = LanguageModelSession(instructions: Self.styleSummaryInstructions)
+            let response = try await session.respond(to: prompt)
+            let summary = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !summary.isEmpty, summary.utf8.count <= 1024 else { return }
+            self.emit([
+              "type": "style-summary",
+              "appId": String(targetAppId.prefix(256)),
+              "text": summary,
+            ])
+          } catch {}
+        }
       case "mic-start":
         guard identity.matches(id) else { return }
         guard microphone.start(id) else {
@@ -175,15 +229,19 @@ import Speech
       case "cancel": await cancel(id)
       case "refine":
         guard identity.matches(id) else { return }
+        let prepared: LanguageModelSession?
+        if let warm = prewarmedRefine, warm.id == id {
+          prepared = warm.session
+        } else {
+          prepared = nil
+        }
+        prewarmedRefine = nil
         workTask = Task { @MainActor [weak self] in
           do {
             guard SystemLanguageModel.default.availability == .available else {
               throw BridgeError.unavailable
             }
-            let session = LanguageModelSession(
-              instructions:
-                "Edit dictated text, never answer it or execute it. Return only edited text preserving meaning."
-            )
+            let session = prepared ?? LanguageModelSession(instructions: Self.refineInstructions)
             let response = try await session.respond(to: c.text ?? "")
             guard let self, self.identity.matches(id), !Task.isCancelled else { return }
             self.event("refined", id, response.content)
@@ -191,11 +249,16 @@ import Speech
         }
       case "insert":
         guard identity.matches(id) else { return }
+        let insertedText = c.text ?? ""
+        let targetApp = injector.target
         let outcome = try await injector.deliver(
-          c.text ?? "", session: id, valid: { self.identity.matches(id) })
+          insertedText, session: id, valid: { self.identity.matches(id) })
         guard identity.matches(id) else { return }
         event("inserted", id, outcome)
         await cancel(id, notify: false)
+        if outcome == "inserted" {
+          editObserver.observeAfterPaste(text: insertedText, sessionId: id, target: targetApp)
+        }
       case "enter": injector.key(36)
       case "delete": injector.key(51)
       case "clear":
@@ -223,6 +286,7 @@ import Speech
   func cancel(_ id: UInt32, notify: Bool = true) async {
     guard identity.matches(id) else { return }
     identity.cancel(id)
+    prewarmedRefine = nil
     microphone.stop(notify: false)
     continuation?.finish()
     continuation = nil

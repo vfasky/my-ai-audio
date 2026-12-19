@@ -8,36 +8,35 @@ import (
 	"github.com/vfasky/my-ai-audio/gui/internal/permission"
 )
 
-// PermissionsPage is the index of the permissions onboarding in pages.
-const PermissionsPage = 6
-
 var permissionIcons = map[permission.Name]*ui.SVG{
 	permission.Bluetooth:     iconBolt,
 	permission.Speech:        iconWave,
 	permission.Accessibility: iconCursor,
 	permission.Automation:    iconSparkle,
-	permission.Microphone:    iconWave,
+	permission.Microphone:    iconMic,
 }
 
-func permissionTone(s permission.State) (fg, bg ui.Color) {
+func permissionTone(pal *palette, s permission.State) (fg, bg ui.Color) {
 	switch s {
 	case permission.Granted:
-		return colGreen, ui.RGBA(48, 209, 88, 0.14)
+		return pal.green, pal.greenSoft
 	case permission.Denied, permission.Restricted:
-		return ui.Hex("#FF6961"), colRedSoft
+		return pal.dangerText, pal.redSoft
 	}
-	return colOrange, colOrangeSoft
+	return pal.orange, pal.orangeSoft
 }
 
 // permissionBanner sends the user to the onboarding before a session can fail.
 func (v *View) permissionBanner(c *ui.Context, missing []permission.Name) {
+	pal := palOf(c)
 	names := make([]string, len(missing))
 	for i, n := range missing {
 		names[i] = permission.Title(n)
 	}
-	ui.Row(c.Key("permission-banner")).Padding(12, 12, 12, 16).Gap(12).Radius(14).Background(colOrangeSoft).Children(func() {
-		ui.Icon(c, iconShield).Size(16, 16).TextColor(colOrange)
-		ui.Text(c, "还需授权："+strings.Join(names, "、")).FontSize(13).TextColor(ui.Hex("#FFC4A3")).Grow(1)
+	ui.Row(c.Key("permission-banner")).Padding(12, 14, 12, 16).Gap(12).Radius(18).
+		Background(pal.orangeSoft).Border(1, pal.peachBorder).Children(func() {
+		ui.Icon(c, iconShield).Size(16, 16).TextColor(pal.orange)
+		ui.Text(c, "还需授权："+strings.Join(names, "、")).FontSize(13).TextColor(pal.warnText).Grow(1)
 		if smallPill(c, "goto-permissions", "前往授权", pillPrimary, nil, false) {
 			v.Page = PermissionsPage
 		}
@@ -45,6 +44,7 @@ func (v *View) permissionBanner(c *ui.Context, missing []permission.Name) {
 }
 
 func (v *View) permissions(c *ui.Context) {
+	pal := palOf(c)
 	s := v.Snapshot.Permissions
 	missing := s.Missing()
 	required := 0
@@ -53,25 +53,39 @@ func (v *View) permissions(c *ui.Context) {
 			required++
 		}
 	}
-	ui.Column(c).Background(colCard).Radius(26).Padding(26, 28).Gap(16).Children(func() {
+	done := len(missing) == 0
+	ui.Column(c).Background(pal.card).Radius(28).Border(1, pal.cardBorder).
+		Shadow(0, 12, 32, 0, pal.cardShadow).Padding(22, 24).Gap(16).Children(func() {
 		ui.Row(c).Gap(16).Children(func() {
-			done := len(missing) == 0
-			ui.Box(c).Size(52, 52).Radius(16).Background(colWell).Border(1, colHairline).Center().Children(func() {
-				ui.Icon(c, iconShield).Size(24, 24).TextColor(pick(done, colGreen, colOrange))
+			ui.Box(c).Size(50, 50).Radius(16).Background(pick(done, pal.badgeMint, pal.badgePeach)).Center().Shrink(0).Children(func() {
+				ui.Icon(c, iconShield).Size(22, 22).TextColor(pick(done, pal.badgeMintFg, pal.badgePeachFg))
 			})
-			ui.Text(c, fmt.Sprintf("%d / %d", required-len(missing), required)).
-				FontSize(19).FontWeight(500).FontFeatures("tnum").Grow(1).AlignSelf(ui.Center)
+			ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
+				headline := fmt.Sprintf("必需权限已就绪 %d / %d", required-len(missing), required)
+				sub := "完成剩余授权后即可随时开口听写，无需反复设置。"
+				if done {
+					headline = fmt.Sprintf("全部就绪 · %d / %d", required, required)
+					sub = "蓝牙、语音识别与自动粘贴均已打通，直接开口说话即可。"
+				}
+				ui.Text(c, headline).FontSize(17.5).FontWeight(600).FontFeatures("tnum")
+				ui.Text(c, sub).FontSize(12.5).TextColor(pal.muted)
+			})
+			if v.Page == PermissionsPage && done {
+				if pill(c, "onboarding-done", "开始使用", pillPrimary, nil, iconArrow, false) {
+					v.Page = VoicePage
+				}
+			}
 		})
 		ui.Progress(c, float64(required-len(missing))/float64(required)).Label("必需权限进度")
 	})
-	group(c, "required", "必需", nil, func() {
+	group(c, "required", "必需权限", nil, func() {
 		for _, n := range permission.Names {
 			if permission.Required(n) {
 				v.permissionRow(c, n, s[n])
 			}
 		}
 	})
-	group(c, "optional", "可选", nil, func() {
+	group(c, "optional", "可选增强", nil, func() {
 		for _, n := range permission.Names {
 			if !permission.Required(n) {
 				v.permissionRow(c, n, s[n])
@@ -80,20 +94,36 @@ func (v *View) permissions(c *ui.Context) {
 	})
 }
 
+func permissionBadgeColors(pal *palette, n permission.Name) (bg, fg ui.Color) {
+	switch n {
+	case permission.Bluetooth:
+		return pal.badgeBlue, pal.badgeBlueFg
+	case permission.Speech:
+		return pal.badgePeach, pal.badgePeachFg
+	case permission.Accessibility:
+		return pal.badgeYellow, pal.badgeYellowFg
+	case permission.Automation:
+		return pal.badgePink, pal.badgePinkFg
+	default:
+		return pal.badgeMint, pal.badgeMintFg
+	}
+}
+
 func (v *View) permissionRow(c *ui.Context, n permission.Name, st permission.State) {
+	pal := palOf(c)
 	row(c, string(n), func() {
-		ui.Box(c).Size(34, 34).Radius(17).Background(colPill).Center().Children(func() {
-			ui.Icon(c, permissionIcons[n]).Size(15, 15).TextColor(pick(st == permission.Granted, colGreen, colSubtle))
-		})
+		bgIcon, fgIcon := permissionBadgeColors(pal, n)
+		pastelBadge(c, permissionIcons[n], bgIcon, fgIcon)
 		ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-			ui.Text(c, permission.Title(n)).FontSize(14).FontWeight(500).SingleLine()
+			ui.Text(c, permission.Title(n)).FontSize(14).FontWeight(550).SingleLine()
+			ui.Text(c, permission.Purpose(n)).FontSize(12).TextColor(pal.muted).LineHeight(1.4)
 			if n == permission.Accessibility && st != permission.Granted {
 				// macOS keeps the old grant after a re-signed build but refuses it.
 				ui.Text(c, "已打开仍显示未授权：在列表中移除伊言后重新授权。").
-					FontSize(11.5).TextColor(ui.Hex("#FF9A62")).LineHeight(1.4)
+					FontSize(11.5).TextColor(pal.warnIcon).LineHeight(1.4)
 			}
 		})
-		fg, bg := permissionTone(st)
+		fg, bg := permissionTone(pal, st)
 		ui.Badge(c, permission.Label(st)).Background(bg).TextColor(fg)
 		if st == permission.Granted {
 			return

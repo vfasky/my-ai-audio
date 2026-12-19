@@ -11,13 +11,14 @@ import (
 	"time"
 )
 
-// Engines: Apple SpeechAnalyzer, Alipay MaaS, Alibaba Cloud Omni Realtime, or
-// Volcengine Doubao.
+// Engines: Apple SpeechAnalyzer, Alipay MaaS, Alibaba Cloud Omni Realtime,
+// Volcengine Doubao, or an OpenAI-compatible transcription API.
 const (
 	EngineLocal  = "local"
 	EngineAlipay = "alipay"
 	EngineOmni   = "aliyun-omni"
 	EngineDoubao = "doubao"
+	EngineOpenAI = "openai"
 )
 
 const defaultOmniModel = "qwen3.8-omni-flash-realtime"
@@ -85,13 +86,29 @@ type Config struct {
 
 // Online reports whether c sends audio to an online engine.
 func (c Config) Online() bool {
-	return c.Engine == EngineAlipay || c.Engine == EngineOmni || c.Engine == EngineDoubao
+	return c.Engine == EngineAlipay || c.Engine == EngineOmni || c.Engine == EngineDoubao || c.Engine == EngineOpenAI
 }
 
 // Streaming reports whether c recognizes the audio while it arrives; the
 // other online models recognize the whole recording once it ends.
 func (c Config) Streaming() bool {
 	return c.Engine == EngineOmni || c.Engine == EngineDoubao || (c.Engine == EngineAlipay && c.Model != modelFlash)
+}
+
+// MaxHotwords bounds the personal vocabulary terms sent to an online recognizer
+// when the user explicitly turns online hotword biasing on.
+const MaxHotwords = 30
+
+// SupportsHotwords reports whether c accepts inline per-session hotwords
+// without requiring a pre-registered server-side vocabulary ID.
+func (c Config) SupportsHotwords() bool {
+	switch c.Engine {
+	case EngineDoubao, EngineOmni, EngineOpenAI:
+		return true
+	case EngineAlipay:
+		return c.Model == modelFlash
+	}
+	return false
 }
 
 // modelFlash recognizes a whole recording in one HTTP request.
@@ -133,16 +150,22 @@ var Choices = []Choice{
 	{"aliyun-omni", "阿里云百炼 · Omni Realtime（WebSocket）", Config{Engine: EngineOmni, Model: defaultOmniModel}},
 	{"doubao/" + doubaoSeedDuration, "豆包 · 流式语音识别 2.0（小时版）", Config{Engine: EngineDoubao, Model: doubaoSeedDuration}},
 	{"doubao/" + doubaoSeedConcurrent, "豆包 · 流式语音识别 2.0（并发版）", Config{Engine: EngineDoubao, Model: doubaoSeedConcurrent}},
+	{"openai", "OpenAI 兼容接口（非流式）", Config{Engine: EngineOpenAI}},
 }
 
 // Normalize fills Omni defaults and maps unknown preset engines/models to
-// local. Custom Omni endpoints and model names are checked by Validate.
+// local. Custom Omni/OpenAI endpoints and model names are checked by Validate.
 func Normalize(c Config) Config {
 	if c.Engine == EngineOmni {
 		c.Endpoint, c.Model = strings.TrimSpace(c.Endpoint), strings.TrimSpace(c.Model)
 		if c.Model == "" {
 			c.Model = defaultOmniModel
 		}
+		return c
+	}
+	if c.Engine == EngineOpenAI {
+		c.Endpoint = strings.TrimRight(strings.TrimSpace(c.Endpoint), "/")
+		c.Model = strings.TrimSpace(c.Model)
 		return c
 	}
 	for _, ch := range Choices {
@@ -157,7 +180,7 @@ func Normalize(c Config) Config {
 func ChoiceOf(c Config) Choice {
 	c = Normalize(c)
 	for _, ch := range Choices {
-		if ch.Config == c || (c.Engine == EngineOmni && ch.Config.Engine == EngineOmni) {
+		if ch.Config == c || (c.Engine == EngineOmni && ch.Config.Engine == EngineOmni) || (c.Engine == EngineOpenAI && ch.Config.Engine == EngineOpenAI) {
 			ch.Config = c
 			return ch
 		}
@@ -165,7 +188,7 @@ func ChoiceOf(c Config) Choice {
 	return Choices[0]
 }
 
-// KeyAccount separates providers and custom Omni endpoints. Existing Alipay
+// KeyAccount separates providers and custom endpoints. Existing Alipay
 // credentials keep their original account.
 func KeyAccount(c Config) string {
 	switch c.Engine {
@@ -173,6 +196,8 @@ func KeyAccount(c Config) string {
 		return "asr:aliyun-omni:" + c.ServerURL()
 	case EngineDoubao:
 		return "asr:doubao"
+	case EngineOpenAI:
+		return "asr:openai:" + c.ServerURL()
 	}
 	return "asr:alipay-maas"
 }
@@ -183,15 +208,17 @@ func (c Config) Provider() string {
 		return "阿里云百炼"
 	case EngineDoubao:
 		return "火山引擎豆包"
+	case EngineOpenAI:
+		return "OpenAI 兼容接口"
 	}
 	return "支付宝 MaaS"
 }
 
-// ServerURL is the Omni WebSocket address, empty until a workspace is set.
+// ServerURL is the custom endpoint address, empty until set.
 func (c Config) ServerURL() string { return strings.TrimSpace(c.Endpoint) }
 
 func (c Config) Host() string {
-	if c.Engine == EngineOmni {
+	if c.Engine == EngineOmni || c.Engine == EngineOpenAI {
 		u, err := url.Parse(c.ServerURL())
 		if err == nil {
 			return u.Host
@@ -222,6 +249,15 @@ func (c Config) Validate() error {
 			return ErrConfig
 		}
 	}
+	if c.Engine == EngineOpenAI {
+		u, err := url.Parse(c.ServerURL())
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" || len(c.ServerURL()) > 1024 {
+			return ErrHTTPEndpoint
+		}
+		if c.Model == "" || len(c.Model) > 128 || strings.ContainsAny(c.Model, " \t\r\n/?#") {
+			return ErrConfig
+		}
+	}
 	return nil
 }
 
@@ -242,11 +278,12 @@ var StartTimeout = 4 * time.Second
 
 // Why a session failed, for Message to explain.
 var (
-	ErrKey       = errors.New("asr: key unavailable")
-	ErrConfig    = errors.New("asr: invalid engine or model")
-	ErrEndpoint  = errors.New("asr: invalid WebSocket endpoint")
-	ErrWorkspace = errors.New("asr: workspace missing")
-	ErrProtocol  = errors.New("asr: invalid reply")
+	ErrKey          = errors.New("asr: key unavailable")
+	ErrConfig       = errors.New("asr: invalid engine or model")
+	ErrEndpoint     = errors.New("asr: invalid WebSocket endpoint")
+	ErrHTTPEndpoint = errors.New("asr: invalid HTTPS endpoint")
+	ErrWorkspace    = errors.New("asr: workspace missing")
+	ErrProtocol     = errors.New("asr: invalid reply")
 )
 
 // StatusError is a refused WebSocket upgrade or HTTP request.
@@ -272,6 +309,8 @@ func Message(err error) string {
 		return "阿里云百炼需要工作空间：请在“语音识别”页选择地域并填写有效的工作空间 ID（字母、数字和连字符）。"
 	case errors.Is(err, ErrEndpoint):
 		return "WebSocket 端点必须是 wss:// 地址，不能包含凭据、查询参数或片段；模型名请单独填写。"
+	case errors.Is(err, ErrHTTPEndpoint):
+		return "端点必须是 https:// 地址，不能包含凭据、查询参数或片段。"
 	case errors.Is(err, ErrConfig):
 		return "在线识别引擎或模型配置无效，请检查“语音识别”设置。"
 	case errors.Is(err, ErrKey):

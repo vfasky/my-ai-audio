@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -48,14 +49,62 @@ func doubaoFrame(kind, flags byte, payload []byte) []byte {
 	return append(b, payload...)
 }
 
-func doubaoRequest() []byte {
+func doubaoRequest(hotwords ...string) []byte {
+	req := map[string]any{
+		"model_name": "bigmodel", "enable_itn": true, "enable_punc": true,
+	}
+	if ctxJSON := doubaoHotwordsContext(hotwords); ctxJSON != "" {
+		req["corpus"] = map[string]any{"context": ctxJSON}
+	}
 	b, _ := json.Marshal(map[string]any{
-		"audio": map[string]any{"format": "pcm", "codec": "raw", "rate": 16000, "bits": 16, "channel": 1},
-		"request": map[string]any{
-			"model_name": "bigmodel", "enable_itn": true, "enable_punc": true,
-		},
+		"audio":   map[string]any{"format": "pcm", "codec": "raw", "rate": 16000, "bits": 16, "channel": 1},
+		"request": req,
 	})
 	return doubaoFrame(doubaoFullClient, 0, b)
+}
+
+func doubaoHotwordsContext(hotwords []string) string {
+	words := sanitizeHotwords(hotwords)
+	if len(words) == 0 {
+		return ""
+	}
+	type item struct {
+		Word string `json:"word"`
+	}
+	list := make([]item, len(words))
+	for i, w := range words {
+		list[i] = item{Word: w}
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(map[string]any{"hotwords": list}) != nil {
+		return ""
+	}
+	return strings.TrimSpace(buf.String())
+}
+
+func sanitizeHotwords(hotwords []string) []string {
+	if len(hotwords) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(hotwords), MaxHotwords))
+	totalChars := 0
+	for _, w := range hotwords {
+		w = strings.TrimSpace(w)
+		if w == "" || len(w) > 128 {
+			continue
+		}
+		if totalChars+len(w) > 600 {
+			break
+		}
+		out = append(out, w)
+		totalChars += len(w)
+		if len(out) >= MaxHotwords {
+			break
+		}
+	}
+	return out
 }
 
 func doubaoHeader(key, resource string) http.Header {
@@ -158,7 +207,7 @@ func (s *Session) recognizeDoubao(key string, start *time.Timer) (string, error)
 		return "", err
 	}
 	go func() { <-s.ctx.Done(); ws.Close() }()
-	if err := ws.WriteBinary(doubaoRequest()); err != nil {
+	if err := ws.WriteBinary(doubaoRequest(s.opts.Hotwords...)); err != nil {
 		return "", err
 	}
 	ready, partial := false, ""

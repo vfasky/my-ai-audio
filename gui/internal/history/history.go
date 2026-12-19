@@ -65,6 +65,26 @@ func (e Entry) Text() string {
 // Empty: e holds no words.
 func (e Entry) Empty() bool { return strings.TrimSpace(e.Text()) == "" }
 
+// ReplaceText updates the entry's delivered (or latest) text to next,
+// preserving the pre-correction recognition in Original when Inserted changes.
+func (e *Entry) ReplaceText(next string) bool {
+	if strings.TrimSpace(next) == "" || next == e.Text() {
+		return false
+	}
+	switch {
+	case e.Inserted != "":
+		if e.Original == "" {
+			e.Original = e.Inserted
+		}
+		e.Inserted = next
+	case e.Original != "":
+		e.Original = next
+	default:
+		e.Live = next
+	}
+	return true
+}
+
 // Store holds the entries, oldest first.
 type Store struct {
 	Entries []Entry `json:"entries"`
@@ -208,17 +228,36 @@ func (s *Store) Prune(now time.Time) bool {
 	return dropped
 }
 
+// ContainsFold reports whether e contains an already-lowercased non-empty query
+// without concatenating e's fields into a temporary multi-kilobyte string.
+func (e Entry) ContainsFold(lowerQuery string) bool {
+	if lowerQuery == "" {
+		return true
+	}
+	return (e.Inserted != "" && containsLower(e.Inserted, lowerQuery)) ||
+		(e.Original != "" && e.Original != e.Inserted && containsLower(e.Original, lowerQuery)) ||
+		(e.Live != "" && e.Live != e.Original && e.Live != e.Inserted && containsLower(e.Live, lowerQuery))
+}
+
+func containsLower(s, lowerSub string) bool {
+	return strings.Contains(strings.ToLower(s), lowerSub)
+}
+
 // Recent returns the entries with words, newest first, matching query
 // when it is not empty, at most limit of them when limit is positive.
 func (s *Store) Recent(query string, limit int) []Entry {
 	query = strings.ToLower(strings.TrimSpace(query))
-	var out []Entry
+	capHint := len(s.Entries)
+	if limit > 0 && limit < capHint {
+		capHint = limit
+	}
+	out := make([]Entry, 0, capHint)
 	for i := len(s.Entries) - 1; i >= 0; i-- {
 		e := s.Entries[i]
 		if e.Empty() {
 			continue
 		}
-		if query != "" && !strings.Contains(strings.ToLower(e.Text()+"\n"+e.Original+"\n"+e.Live), query) {
+		if query != "" && !e.ContainsFold(query) {
 			continue
 		}
 		out = append(out, e)

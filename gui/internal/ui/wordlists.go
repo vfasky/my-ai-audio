@@ -7,26 +7,36 @@ import (
 	"github.com/vfasky/my-ai-audio/gui/internal/wordlists"
 )
 
+// wordlists renders the built-in public dictionary packs. Toggles apply and
+// persist immediately without requiring a separate Save button.
 func (v *View) wordlists(c *ui.Context) {
-	group(c, "public-wordlists", "", nil, func() {
+	pal := palOf(c)
+	group(c, "public-wordlists", "内置行业词包", func() {
+		ui.Text(c, "开箱默认启用，切换即自动生效").FontSize(12).TextColor(pal.muted).SingleLine()
+	}, func() {
 		for _, source := range wordlists.Catalog() {
 			row(c, "pack-"+source.ID, func() {
-				name, toggle := "通用基础词库", "启用通用基础词库"
+				name, toggle, desc := "通用基础词库", "启用通用基础词库", "覆盖日常高频专名、常用表达与易混同音词"
+				bg, fg := pal.badgeYellow, pal.badgeYellowFg
 				disabled := &v.Packs.BaseDisabled
 				if source.ID == "it" {
-					name, toggle = "IT 行业包", "启用 IT 行业包"
+					name, toggle, desc = "IT 行业包", "启用 IT 行业包", "覆盖编程语言、云服务、开源工具与研发术语"
+					bg, fg = pal.badgeBlue, pal.badgeBlueFg
 					disabled = &v.Packs.ITDisabled
 				}
-				ui.Text(c, fmt.Sprintf("%s · %d 词", name, source.Terms)).FontSize(14).FontWeight(500).Grow(1).MinWidth(0)
+				pastelBadge(c, iconBook, bg, fg)
+				ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+					ui.Text(c, fmt.Sprintf("%s · %s 词", name, formatInt(source.Terms))).FontSize(14).FontWeight(550).SingleLine()
+					ui.Text(c, desc).FontSize(12).TextColor(pal.muted).SingleLine()
+				})
 				enabled := !*disabled
-				ui.Switch(c, &enabled).Label(toggle)
-				*disabled = !enabled
+				if ui.Switch(c, &enabled).Label(toggle).Changed() {
+					*disabled = !enabled
+					if v.Actions.ConfigurePacks != nil {
+						v.Actions.ConfigurePacks(v.Packs)
+					}
+				}
 			})
-		}
-	})
-	ui.Row(c).Justify(ui.End).Children(func() {
-		if pill(c, "save-packs", "保存", pillPrimary, nil, nil, false) {
-			v.Actions.ConfigurePacks(v.Packs)
 		}
 	})
 	s := v.Snapshot

@@ -7,7 +7,7 @@ import (
 	"github.com/vfasky/my-ai-audio/gui/internal/history"
 )
 
-func TestHistoryPageListsCopiesAndDeletes(t *testing.T) {
+func TestHistoryPageListsFiltersCopiesAndDeletes(t *testing.T) {
 	var rec intents
 	v := testView(&rec)
 	var deleted []uint64
@@ -21,13 +21,20 @@ func TestHistoryPageListsCopiesAndDeletes(t *testing.T) {
 		{ID: 1, Started: now.Add(-24 * time.Hour), Duration: 3000, Source: "hotkey", Engine: "Apple 本地", State: history.Inserted, Original: "你好世界", Inserted: "你好，世界。"},
 	}
 	tt := newTester(v)
-	if err := tt.Click("历史记录"); err != nil || v.Page != HistoryPage {
+	if err := tt.Click("记录"); err != nil || v.Page != HistoryPage {
 		t.Fatalf("navigate: %v page %d", err, v.Page)
 	}
-	for _, want := range []string{"取消前说的话", "你好，世界。", "已取消", "已插入", "今天 14:00 · 12:34 · 工牌", "昨天 15:00 · 0:03 · Mac 麦克风 · Apple 本地"} {
+	for _, want := range []string{"取消前说的话", "你好，世界。", "已取消", "已插入", "今天 14:00 · 12:34 · 工牌 · 6 字", "昨天 15:00 · 0:03 · Mac 麦克风 · Apple 本地 · 6 字"} {
 		if !tt.HasText(want) {
 			t.Fatalf("missing %q in %q", want, tt.Texts())
 		}
+	}
+	// Filter to non-inserted entries to recover cancelled/failed dictations.
+	if err := tt.Click("待找回"); err != nil || !tt.HasText("取消前说的话") || tt.HasText("你好，世界。") {
+		t.Fatalf("filter issues: %v %q", err, tt.Texts())
+	}
+	if err := tt.Click("全部"); err != nil {
+		t.Fatal(err)
 	}
 	if err := tt.Click("复制"); err != nil || tt.Clipboard() != "取消前说的话" || !tt.HasText("已复制") {
 		t.Fatalf("copy: %v %q", err, tt.Clipboard())
@@ -90,5 +97,34 @@ func TestLimitNotice(t *testing.T) {
 	}
 	if FormatLimit(230*time.Second) != "3 分 50 秒" || clock(754*time.Second) != "12:34" {
 		t.Fatal(FormatLimit(230*time.Second), clock(754*time.Second))
+	}
+}
+
+func TestHistorySegmentedWordCorrectionWithOptionalRuleToggle(t *testing.T) {
+	var rec intents
+	v := testView(&rec)
+	v.Page = HistoryPage
+	v.Snapshot.Now = time.Date(2026, 12, 19, 8, 30, 0, 0, time.Local)
+	v.Snapshot.History = []history.Entry{
+		{ID: 7, Started: v.Snapshot.Now.Add(-time.Minute), Duration: 4000, Source: "hotkey", State: history.Inserted, Inserted: "去掉最小化。"},
+	}
+	tt := newTester(v)
+	if err := tt.Click("最小化"); err != nil {
+		t.Fatalf("click word on HistoryPage: %v", err)
+	}
+	if !v.corr.open || v.corr.from != "最小化" || !v.corr.saveRule {
+		t.Fatalf("history popover state: %+v", v.corr)
+	}
+	// Uncheck "同时加入固定纠错" for a one-off edit, then submit via Enter.
+	if err := tt.Click("同时加入固定纠错"); err != nil || v.corr.saveRule {
+		t.Fatalf("toggle saveRule checkbox: err=%v saveRule=%v", err, v.corr.saveRule)
+	}
+	v.corr.to = "全屏按钮"
+	tt.Frame()
+	if err := tt.Click("纠正"); err != nil {
+		t.Fatalf("submit history correction: %v", err)
+	}
+	if len(rec.corrections) != 1 || rec.corrections[0].EntryID != 7 || rec.corrections[0].From != "最小化" || rec.corrections[0].To != "全屏按钮" || rec.corrections[0].SaveRule {
+		t.Fatalf("history correction payload: %+v", rec.corrections)
 	}
 }

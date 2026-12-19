@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "source_url": "https://github.com/mozillazg/phrase-pinyin-data/blob/99b9fa87503f6598c94dd7c083c170b71675410b/pinyin.txt",
+  "license": "MIT",
+  "input_sha256": "8dc18f4d07772759d8a96ca3a0882d5aa8b5db012fe654c71ed5e48a6a457aa8",
+  "output_sha256": "77ccc783c9c9301158559fe20619267fb33f85741a5fd9e02bfe197ea6a87e2d",
+  "input_rows": 47154,
+  "phrases": 36693
+}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,8 +13,9 @@ import (
 	"time"
 )
 
-// The whole-recording model: the session keeps the audio in memory and,
-// once it ends, sends it as one WAV in a multimodal generation request.
+// The whole-recording model: the session encodes incoming PCM incrementally
+// into 48 kbps MP3 frames and, once recording ends, sends the MP3 in one
+// HTTP request.
 
 // maxWhole bounds the kept audio: ten seconds past WholeMaxDuration, at
 // which the coordinator ends the recording.
@@ -25,36 +25,54 @@ const maxWhole = int((WholeMaxDuration+10*time.Second)/time.Second) * 32000
 // processing timeout so that its reason ends the session.
 const wholeTimeout = 45 * time.Second
 
-// recognizeWhole is ready at once, keeps the audio until Finish, then
-// recognizes all of it.
+// recognizeWhole is ready at once, encodes PCM into MP3 as it arrives until
+// Finish, then recognizes all of it.
 func (s *Session) recognizeWhole(key string) (string, error) {
 	s.emit(Event{Type: "ready"})
-	var pcm []byte
+	enc := newMP3Encoder()
+	totalPCM := 0
 	for {
 		select {
 		case <-s.ctx.Done():
 			return "", s.ctx.Err()
 		case b := <-s.out:
 			if len(b) == 0 {
+				audio := enc.Close()
 				ctx, cancel := context.WithTimeout(s.ctx, wholeTimeout)
 				defer cancel()
-				return flash(ctx, s.opts.Config.Model, key, pcm)
+				if s.opts.Config.Engine == EngineOpenAI {
+					return transcribeOpenAI(ctx, s.opts.Config, key, audio, s.opts.Hotwords)
+				}
+				return flash(ctx, s.opts.Config.Model, key, audio, s.opts.Hotwords)
 			}
-			if len(pcm)+len(b) > maxWhole {
+			if totalPCM+len(b) > maxWhole {
 				return "", errors.New("asr: recording too long")
 			}
-			pcm = append(pcm, b...)
+			totalPCM += len(b)
+			enc.WritePCM(b)
 		}
 	}
 }
 
-func flash(ctx context.Context, model, key string, pcm []byte) (string, error) {
+func flash(ctx context.Context, model, key string, mp3Audio []byte, hotwords ...[]string) (string, error) {
+	var hw []string
+	if len(hotwords) > 0 {
+		hw = sanitizeHotwords(hotwords[0])
+	}
+	messages := make([]any, 0, 2)
+	if len(hw) > 0 {
+		messages = append(messages, map[string]any{
+			"role":    "system",
+			"content": []any{map[string]any{"text": strings.Join(hw, ", ")}},
+		})
+	}
+	messages = append(messages, map[string]any{
+		"role":    "user",
+		"content": []any{map[string]any{"audio": "data:audio/mpeg;base64," + base64.StdEncoding.EncodeToString(mp3Audio)}},
+	})
 	body, _ := json.Marshal(map[string]any{
 		"model": model,
-		"input": map[string]any{"messages": []any{map[string]any{
-			"role":    "user",
-			"content": []any{map[string]any{"audio": "data:audio/wav;base64," + base64.StdEncoding.EncodeToString(wav(pcm))}},
-		}}},
+		"input": map[string]any{"messages": messages},
 		"parameters": map[string]any{
 			"result_format": "message",
 			"asr_options":   map[string]any{"enable_lid": true, "enable_itn": false},
@@ -66,8 +84,7 @@ func flash(ctx context.Context, model, key string, pcm []byte) (string, error) {
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }}
-	resp, err := client.Do(req)
+	resp, err := httpClient().Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
@@ -75,6 +92,7 @@ func flash(ctx context.Context, model, key string, pcm []byte) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
+	noteWarm(flashEndpoint)
 	if resp.StatusCode != http.StatusOK {
 		return "", &StatusError{Code: resp.StatusCode, Reason: errorCode(io.LimitReader(resp.Body, 4096))}
 	}
@@ -109,22 +127,4 @@ func flashText(b []byte) (string, error) {
 		text.WriteString(c.Text)
 	}
 	return strings.TrimSpace(tags.ReplaceAllString(text.String(), "")), nil
-}
-
-// wav wraps 16 kHz 16-bit mono PCM in a WAV header.
-func wav(pcm []byte) []byte {
-	h := make([]byte, 0, 44+len(pcm))
-	h = append(h, "RIFF"...)
-	h = binary.LittleEndian.AppendUint32(h, uint32(36+len(pcm)))
-	h = append(h, "WAVEfmt "...)
-	h = binary.LittleEndian.AppendUint32(h, 16)
-	h = binary.LittleEndian.AppendUint16(h, 1)     // PCM
-	h = binary.LittleEndian.AppendUint16(h, 1)     // mono
-	h = binary.LittleEndian.AppendUint32(h, 16000) // sample rate
-	h = binary.LittleEndian.AppendUint32(h, 32000) // byte rate
-	h = binary.LittleEndian.AppendUint16(h, 2)     // block align
-	h = binary.LittleEndian.AppendUint16(h, 16)    // bits per sample
-	h = append(h, "data"...)
-	h = binary.LittleEndian.AppendUint32(h, uint32(len(pcm)))
-	return append(h, pcm...)
 }

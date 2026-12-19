@@ -3,8 +3,9 @@ module github.com/vfasky/my-ai-audio/gui
 go 1.27.3
 
 require (
+	github.com/braheezy/shine-mp3 v0.2.0
 	github.com/ebitengine/purego v0.11.1
-	github.com/egoist/mygo v0.9.1
+	github.com/egoist/mygo v0.11.1
 	github.com/mozillazg/go-pinyin v0.21.0
 	github.com/yanyiwu/gojieba v1.4.7
 )

@@ -14,6 +14,8 @@ MyGo 是独立实现的 Go Voice 桌面宿主。Go Voice 图稿来自 `assets/br
 | golang.org/x/net v0.59.0 | MyGo 网络依赖 | BSD；`licenses/x-net-BSD.txt` |
 | golang.org/x/text v0.43.0 | MyGo 语言区域（i18n）依赖 | BSD；`licenses/x-text-BSD.txt` |
 | go-pinyin v0.21.0，<https://github.com/mozillazg/go-pinyin> | 提供拼音读音，用于在润色时找出词库词的同音字 | MIT，Copyright (c) 2016 mozillazg；`licenses/go-pinyin-MIT.txt` |
+| phrase-pinyin-data，版本 `99b9fa87503f6598c94dd7c083c170b71675410b`，<https://github.com/mozillazg/phrase-pinyin-data> | 编译 36,693 条多音词词级拼音读音，用于词级多音字同音消歧 | MIT，Copyright (c) 2016 mozillazg；`licenses/phrase-pinyin-data-MIT.txt`。源文件及生成文件摘要保留在 `internal/phonetics/data/manifest.json` |
+| librime，<https://github.com/rime/librime> | 逻辑时钟指数衰减（Frecency）动态词权排序数学模型参考 | 仅参考 BSD-3-Clause 数学衰减模型，未复制或随附 librime 源码 |
 | gojieba v1.4.7，<https://github.com/yanyiwu/gojieba>，含随附的 CppJieba、limonp 和词典 | 本地中文词边界，以及编译后的 96,336 词通用纠错词库 | MIT；上游声明见 `licenses/gojieba-MIT.txt`、`licenses/cppjieba-MIT.txt` 和 `licenses/limonp-MIT.txt` |
 | THUOCL IT，版本 `a30ce79d895d01ab5132a5c74c29703ff7efb4cc`，<https://github.com/thunlp/THUOCL> | 离线 IT 纠错候选：从 16,000 行源数据筛选 12,854 个中文词条，预计算单字读音 | MIT，Copyright (c) 2018 THUNLP；`licenses/THUOCL-MIT.txt`。源文件及生成文件摘要保留在 `internal/wordlists/data/manifest.json` |
 | espflash 4.6.0，<https://github.com/esp-rs/espflash> | FirmwareHelper 使用的 USB 刷写 Rust 库；属于 esp-rs 项目，并非 Espressif 官方主要刷写工具 | MIT OR Apache-2.0；上游完整文本见 `licenses/espflash-MIT.txt` 和 `licenses/espflash-Apache-2.0.txt`；版本由 `firmware-helper/Cargo.lock` 固定 |

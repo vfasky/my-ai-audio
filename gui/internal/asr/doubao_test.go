@@ -260,10 +260,10 @@ func TestParseDoubao(t *testing.T) {
 }
 
 func TestDoubaoConfigAndCredentialIsolation(t *testing.T) {
-	if len(Choices) != 7 {
+	if len(Choices) != 8 {
 		t.Fatalf("choices: %d", len(Choices))
 	}
-	for _, ch := range Choices[5:] {
+	for _, ch := range Choices[5:7] {
 		c := ch.Config
 		if c.Engine != EngineDoubao || !strings.HasPrefix(c.Model, "volc.") || !c.Online() || !c.Streaming() || c.Validate() != nil ||
 			Normalize(c) != c || ChoiceOf(c).ID != ch.ID || c.Host() != "openspeech.bytedance.com" || KeyAccount(c) != "asr:doubao" {

@@ -22,11 +22,15 @@ func omniEvent(kind string, fields map[string]any) []byte {
 	return b
 }
 
-func omniUpdate() []byte {
+func omniUpdate(hotwords ...string) []byte {
+	trans := map[string]any{"model": "qwen3-asr-flash-realtime"}
+	if words := sanitizeHotwords(hotwords); len(words) > 0 {
+		trans["corpus"] = map[string]any{"text": strings.Join(words, " ")}
+	}
 	return omniEvent("session.update", map[string]any{"session": map[string]any{
 		"modalities":                []string{"text"},
 		"input_audio_format":        "pcm16",
-		"input_audio_transcription": map[string]any{"model": "qwen3-asr-flash-realtime"},
+		"input_audio_transcription": trans,
 		"turn_detection":            nil,
 	}})
 }
@@ -83,7 +87,7 @@ func (s *Session) recognizeOmni(key string, start *time.Timer) (string, error) {
 				return "", ErrProtocol
 			}
 			created = true
-			if err := ws.WriteText(omniUpdate()); err != nil {
+			if err := ws.WriteText(omniUpdate(s.opts.Hotwords...)); err != nil {
 				return "", err
 			}
 		case "session.updated":

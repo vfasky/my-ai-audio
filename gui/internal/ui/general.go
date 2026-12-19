@@ -6,29 +6,60 @@ import (
 	"github.com/vfasky/my-ai-audio/gui/internal/permission"
 )
 
-// GeneralPage is the index of the app's own settings in pages.
-const GeneralPage = 7
+var appearanceChoices = []struct {
+	id, label string
+}{
+	{AppearanceSystem, "跟随系统"},
+	{AppearanceLight, "浅色"},
+	{AppearanceDark, "深色"},
+}
 
-// general holds how go-voice itself behaves; the system's login items are the
-// truth for opening at login, so the switch shows what they report.
+var appearanceLabels = []string{"跟随系统", "浅色", "深色"}
+
+func appearanceIndex(mode string) int {
+	for i, ch := range appearanceChoices {
+		if ch.id == mode {
+			return i
+		}
+	}
+	return 0
+}
+
+// general holds everyday preferences that take effect immediately: Mac
+// microphone hotkey fallback, login launch, and interface appearance.
 func (v *View) general(c *ui.Context) {
+	pal := palOf(c)
 	s := v.Snapshot
-	group(c, "startup", "", nil, func() {
+	v.hotkey(c)
+	group(c, "startup-appearance", "启动与外观", nil, func() {
 		row(c, "open-at-login", func() {
-			ui.Box(c).Size(34, 34).Radius(17).Background(colPill).Center().Children(func() {
-				ui.Icon(c, iconPower).Size(15, 15).TextColor(pick(s.OpenAtLogin, colGreen, colSubtle))
+			pastelBadge(c, iconPower, pal.badgeMint, pal.badgeMintFg)
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, "登录时打开").FontSize(14).FontWeight(550).SingleLine()
+				ui.Text(c, "开机自动静默驻留菜单栏，随时开口就说").FontSize(12).TextColor(pal.muted).SingleLine()
 			})
-			label(c, "登录时打开")
 			on := s.OpenAtLogin
 			if ui.Switch(c, &on).Label("登录时打开伊言").Changed() {
 				v.Actions.SetOpenAtLogin(on)
 			}
 		})
+		row(c, "appearance-mode", func() {
+			pastelBadge(c, iconSun, pal.badgeYellow, pal.badgeYellowFg)
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, "外观").FontSize(14).FontWeight(550).SingleLine()
+				ui.Text(c, "浅色通透磨砂与深色曜石风格即时切换").FontSize(12).TextColor(pal.muted).SingleLine()
+			})
+			i := appearanceIndex(NormalizeAppearance(s.Appearance))
+			if segmented(c, "appearance-seg", &i, appearanceLabels) && v.Actions.SetAppearance != nil {
+				v.Actions.SetAppearance(appearanceChoices[i].id)
+			}
+		})
 	})
 	if s.LoginApproval {
-		ui.Row(c.Key("login-approval")).Padding(12, 12, 12, 16).Gap(12).Radius(14).Background(colOrangeSoft).Children(func() {
-			ui.Icon(c, iconWarn).Size(16, 16).TextColor(colOrange)
-			ui.Text(c, "需在“系统设置 › 通用 › 登录项”中允许伊言。").FontSize(13).TextColor(ui.Hex("#FFC4A3")).Grow(1)
+		ui.Row(c.Key("login-approval")).Padding(12, 14, 12, 16).Gap(12).Radius(18).
+			Background(pal.orangeSoft).Border(1, pal.peachBorder).Children(func() {
+			ui.Icon(c, iconWarn).Size(16, 16).TextColor(pal.orange)
+			ui.Text(c, "需在“系统设置 › 通用 › 登录项”中允许伊言。").FontSize(13).TextColor(pal.warnText).Grow(1)
 			if smallPill(c, "login-items", "打开登录项", pillPrimary, iconArrow, false) {
 				v.Actions.OpenLoginItems()
 			}
@@ -36,7 +67,6 @@ func (v *View) general(c *ui.Context) {
 	} else if s.LoginFeedback != "" {
 		feedback(c, s.LoginFeedback, s.LoginFeedbackOK)
 	}
-	v.hotkey(c)
 }
 
 // customSegment is the segment that opens the modifier picker.
@@ -73,12 +103,14 @@ func (v *View) hotkey(c *ui.Context) {
 	if !custom {
 		v.hotkeyCustom = false
 	}
-	group(c, "hotkey", "", nil, func() {
+	pal := palOf(c)
+	group(c, "hotkey", "Mac 麦克风兜底热键", nil, func() {
 		row(c, "hotkey-chord", func() {
-			ui.Box(c).Size(34, 34).Radius(17).Background(colPill).Center().Children(func() {
-				ui.Icon(c, iconWave).Size(15, 15).TextColor(pick(hotkey.Enabled(current), colOrange, colSubtle))
+			pastelBadge(c, iconMic, pal.badgePeach, pal.badgePeachFg)
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, "按住说话").FontSize(14).FontWeight(550).SingleLine()
+				ui.Text(c, "未佩戴工牌时，按住热键直接用电脑麦克风听写").FontSize(12).TextColor(pal.muted).SingleLine()
 			})
-			label(c, "按住说话")
 			if segmented(c, "hotkey-seg", &i, labels) {
 				v.chooseHotkey(i, current)
 			}
@@ -102,26 +134,29 @@ func (v *View) hotkey(c *ui.Context) {
 		return
 	}
 	if s.HotkeyBusy {
-		ui.Row(c.Key("hotkey-busy")).Padding(12, 12, 12, 16).Gap(12).Radius(14).Background(colOrangeSoft).Children(func() {
-			ui.Icon(c, iconWarn).Size(16, 16).TextColor(colOrange)
+		ui.Row(c.Key("hotkey-busy")).Padding(12, 14, 12, 16).Gap(12).Radius(18).
+			Background(pal.orangeSoft).Border(1, pal.peachBorder).Children(func() {
+			ui.Icon(c, iconWarn).Size(16, 16).TextColor(pal.orange)
 			ui.Text(c, "另一个伊言正在使用热键，退出后自动接管。").
-				FontSize(13).TextColor(ui.Hex("#FFC4A3")).Grow(1)
+				FontSize(13).TextColor(pal.warnText).Grow(1)
 		})
 	}
 	switch st := s.Permissions[permission.Microphone]; st {
 	case permission.Granted:
 	case permission.Denied, permission.Restricted:
-		ui.Row(c.Key("mic-denied")).Padding(12, 12, 12, 16).Gap(12).Radius(14).Background(colOrangeSoft).Children(func() {
-			ui.Icon(c, iconWarn).Size(16, 16).TextColor(colOrange)
-			ui.Text(c, "麦克风未授权").FontSize(13).TextColor(ui.Hex("#FFC4A3")).Grow(1)
+		ui.Row(c.Key("mic-denied")).Padding(12, 14, 12, 16).Gap(12).Radius(18).
+			Background(pal.orangeSoft).Border(1, pal.peachBorder).Children(func() {
+			ui.Icon(c, iconWarn).Size(16, 16).TextColor(pal.orange)
+			ui.Text(c, "麦克风未授权").FontSize(13).TextColor(pal.warnText).Grow(1)
 			if smallPill(c, "mic-settings", "打开系统设置", pillPrimary, iconArrow, false) {
 				v.Actions.OpenSettings(permission.Microphone)
 			}
 		})
 	default:
-		ui.Row(c.Key("mic-request")).Padding(12, 12, 12, 16).Gap(12).Radius(14).Background(colOrangeSoft).Children(func() {
-			ui.Icon(c, iconShield).Size(16, 16).TextColor(colOrange)
-			ui.Text(c, "需要麦克风权限").FontSize(13).TextColor(ui.Hex("#FFC4A3")).Grow(1)
+		ui.Row(c.Key("mic-request")).Padding(12, 14, 12, 16).Gap(12).Radius(18).
+			Background(pal.orangeSoft).Border(1, pal.peachBorder).Children(func() {
+			ui.Icon(c, iconShield).Size(16, 16).TextColor(pal.orange)
+			ui.Text(c, "需要麦克风权限").FontSize(13).TextColor(pal.warnText).Grow(1)
 			if smallPill(c, "mic-request", "授权麦克风", pillPrimary, nil, false) {
 				v.Actions.RequestPermission(permission.Microphone)
 			}
@@ -161,14 +196,15 @@ func (v *View) toggleHotkeyMod(m hotkey.Mods) {
 
 // modChip is a toggle for one modifier key.
 func modChip(c *ui.Context, key, symbol string, on bool) bool {
+	pal := palOf(c)
 	b := ui.ButtonBase(c.Key(key)).Height(28).Width(40).Radius(14).Shrink(0).Justify(ui.Center).Label(symbol)
 	switch {
 	case on:
-		b.Background(ui.Hex("#FFFFFF")).TextColor(colCanvas)
+		b.Background(pal.chipOnBg).TextColor(pal.chipOnFg)
 	case b.Hovered():
-		b.Background(colPillHover).TextColor(colText)
+		b.Background(pal.pillHover).Border(1, pal.pillBorder).TextColor(pal.text)
 	default:
-		b.Background(colPill).TextColor(colMuted)
+		b.Background(pal.pill).Border(1, pal.pillBorder).TextColor(pal.muted)
 	}
 	b.Children(func() { ui.Text(c, symbol).FontSize(14).FontWeight(500).SingleLine() })
 	return b.Clicked()

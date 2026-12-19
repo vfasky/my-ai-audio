@@ -66,7 +66,7 @@ test("build pins macOS targets, cleans failed staging and preserves preexisting 
   await copyFile(resolve(import.meta.dir, "../../main/fw_version.h"), join(dir, "main/fw_version.h"));
   for (const name of ["build.sh", "package-firmware.mjs"]) await copyFile(resolve(import.meta.dir, name), join(scripts, name));
   await Bun.write(join(commands, "uname"), "#!/bin/sh\necho arm64\n");
-  await Bun.write(join(commands, "cargo"), '#!/bin/sh\nprintf "%s\\n" "$MACOSX_DEPLOYMENT_TARGET" "$CGO_CFLAGS" "$CGO_CXXFLAGS" "$CGO_LDFLAGS" > "$GOVOICE_TEST_TARGET_LOG"\nexit 23\n');
+  await Bun.write(join(commands, "cargo"), '#!/bin/sh\nif [ -n "$GOVOICE_TEST_HOLD_FILE" ]; then : > "$GOVOICE_TEST_HOLD_FILE"; while [ -f "$GOVOICE_TEST_HOLD_FILE" ]; do sleep 0.02; done; fi\nprintf "%s\\n" "$MACOSX_DEPLOYMENT_TARGET" "$CGO_CFLAGS" "$CGO_CXXFLAGS" "$CGO_LDFLAGS" > "$GOVOICE_TEST_TARGET_LOG"\nexit 23\n');
   await Bun.write(join(commands, "go"), '#!/bin/sh\n[ "$1" != list ] || echo "$GOVOICE_TEST_JIEBA_MODULE"\nexit 0\n');
   for (const name of ["uname", "cargo", "go"]) await chmod(join(commands, name), 0o755);
   const build = () => Bun.spawn(["/bin/bash", join(scripts, "build.sh")], {
@@ -92,6 +92,49 @@ test("build pins macOS targets, cleans failed staging and preserves preexisting 
   await Bun.write(join(gui, "firmware/owned.txt"), "keep");
   expect(await build()).toBe(1);
   expect(await Bun.file(join(gui, "firmware/owned.txt")).text()).toBe("keep");
+
+  const dead = Bun.spawn(["/usr/bin/true"]);
+  await dead.exited;
+  await mkdir(join(gui, "build"), { recursive: true });
+  await Bun.write(join(gui, "build/.staging-pid"), `${dead.pid}\n`);
+  // Even with a stale owner marker, unknown files in firmware must never be deleted.
+  expect(await build()).toBe(1);
+  expect(await Bun.file(join(gui, "firmware/owned.txt")).text()).toBe("keep");
+  await rm(join(gui, "firmware/owned.txt"));
+
+  // Active owner PID must not be reclaimed while a live session owns staging.
+  await Bun.write(join(gui, "firmware/manifest.json"), "{}");
+  await Bun.write(join(gui, "build/.staging-pid"), `${process.pid}\n`);
+  expect(await build()).toBe(1);
+  expect(await Bun.file(join(gui, "firmware/manifest.json")).text()).toBe("{}");
+
+  // Dead owner PID with only known staged artifacts is safely reclaimed.
+  await mkdir(join(gui, "resources/jieba"));
+  await Bun.write(join(gui, "resources/jieba/jieba.dict.utf8"), "stale dictionary");
+  await Bun.write(join(gui, "build/.staging-pid"), `${dead.pid}\n`);
+  expect(await build()).toBe(23);
+  await expect(access(join(gui, "firmware"))).rejects.toThrow();
+  await expect(access(join(gui, "resources/jieba"))).rejects.toThrow();
+  await expect(access(join(gui, "build/.staging-pid"))).rejects.toThrow();
+
+  // SIGHUP (e.g. closing the terminal running bun dev) runs EXIT cleanup.
+  const holdFile = join(dir, "cargo-hold");
+  const hupChild = Bun.spawn(["/bin/bash", join(scripts, "build.sh")], {
+    env: {
+      ...process.env, PATH: `${commands}:${process.env.PATH}`, WAKU_BUN_EXECUTABLE: process.execPath,
+      GOVOICE_TEST_JIEBA_MODULE: jiebaModule, GOVOICE_TEST_TARGET_LOG: targetLog, GOVOICE_TEST_HOLD_FILE: holdFile,
+    },
+    stdout: "ignore", stderr: "ignore",
+  });
+  while (!(await Bun.file(holdFile).exists())) await Bun.sleep(10);
+  await access(join(gui, "firmware"));
+  await access(join(gui, "resources/jieba"));
+  hupChild.kill("SIGHUP");
+  await rm(holdFile, { force: true });
+  expect(await hupChild.exited).toBe(130);
+  await expect(access(join(gui, "firmware"))).rejects.toThrow();
+  await expect(access(join(gui, "resources/jieba"))).rejects.toThrow();
+  await expect(access(join(gui, "build/.staging-pid"))).rejects.toThrow();
 }));
 
 test("packaged resource verifier rejects tampered manifest and image", () => fixture(async dir => {

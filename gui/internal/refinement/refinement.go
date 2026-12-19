@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -86,8 +88,22 @@ type StatusError struct{ Code int }
 
 func (e *StatusError) Error() string { return fmt.Sprintf("remote refused: HTTP %d", e.Code) }
 
+// defaultHTTPTransport serves HTTPS refinement requests with HTTP/2 and
+// persistent Keep-Alive pooling.
+var defaultHTTPTransport = &http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          16,
+	MaxIdleConnsPerHost:   4,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ExpectContinueTimeout: 1 * time.Second,
+	TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+}
+
 // transport carries remote requests; tests replace it.
-var transport http.RoundTripper = http.DefaultTransport
+var transport http.RoundTripper = defaultHTTPTransport
 
 // TestText and TestTerms are the dictation and vocabulary Test sends: a
 // fixed sample, nothing of the user's speech or vocabulary, whose reply
@@ -141,7 +157,7 @@ const VocabularyRule = "The vocabulary lists names and terms the user says often
 
 // CandidateRule explains the candidates of the prompt: spans whose pinyin
 // matches a vocabulary term.
-const CandidateRule = "candidates lists spans of the dictation whose pinyin matches a vocabulary term (match \"same\": identical pinyin; \"similar\": z/zh, c/ch, s/sh, n/l or -n/-ng confused). Compare each candidate with the original using the complete dictation. boundary \"word\" covers one segmented word, \"words\" covers adjacent words, and \"partial\" cuts a word and needs strong contextual evidence. Segmentation is a clue, not proof: preserve ordinary words when they fit; unfamiliar names may be split across tokens. Never replace inside a correctly spelled vocabulary term."
+const CandidateRule = "candidates lists spans of the dictation whose pinyin matches a vocabulary term (match \"same\": identical pinyin; \"similar\": z/zh, c/ch, s/sh, n/l or -n/-ng confused; \"translit\": Chinese phonetic transliteration of a Latin term; score: acoustic similarity in 0..1). Compare each candidate with the original using the complete dictation. boundary \"word\" covers one segmented word, \"words\" covers adjacent words, and \"partial\" cuts a word and needs strong contextual evidence. Segmentation is a clue, not proof: preserve ordinary words when they fit; unfamiliar names may be split across tokens. Never replace inside a correctly spelled vocabulary term."
 
 const PublicVocabularyRule = "Candidates with source base or it come from public dictionaries, not the user's personal vocabulary. They are ordinary-language or IT suggestions, not evidence of the speaker's intent and not protected spellings. Compare them with the original and personal candidates in the complete sentence. rank is a within-source frequency hint, never a probability; a frequent term alone does not justify an edit. Keep ordinary wording or ambiguous input. Never substitute a public term inside a correctly spelled personal term."
 
@@ -184,6 +200,10 @@ type promptOptions struct{ learn, layout bool }
 // and terms of the dictation, which the app adds to the vocabulary.
 const NewTermsRule = "After the edited text, add one last line <new_terms>…</new_terms>; this line is the only exception to returning only the edited text. Inside it list, separated by commas, at most three proper names or specialized terms that occur in your edited text, are not in the vocabulary, and that a speech recognizer is unlikely to know: names of people, companies, products, brands, apps, projects, or uncommon technical terms, in Chinese or another language. Spell each exactly as in your edited text. Never list ordinary words, common words or phrases, everyday abbreviations, vocabulary terms, or anything that is not in your edited text. When there are none, write <new_terms></new_terms>."
 
+const StyleRule = "style_preference states the user's formatting, punctuation, CJK-Latin spacing, and conciseness preference for the target application. Follow style_preference when formatting the edited text, while preserving every fact and meaning."
+
+const ExamplesRule = "user_edit_examples shows past dictations and how the user edited their punctuation, spacing, casing, and phrasing. Imitate only their stylistic and formatting habits on dictation; never copy words, names, or facts from user_edit_examples into dictation."
+
 func promptFor(text string, evidence Evidence, mode string, o promptOptions, keep []string) string {
 	terms := evidence.Personal
 	candidates, tokens := candidateEvidenceAnalysis(text, evidence)
@@ -197,6 +217,17 @@ func promptFor(text string, evidence Evidence, mode string, o promptOptions, kee
 	}
 	if len(candidates) > 0 {
 		fields["candidates"] = candidates
+	}
+	appStyle := strings.TrimSpace(evidence.AppStyle)
+	var examples []EditExample
+	if mode != "names" {
+		if appStyle != "" {
+			fields["style_preference"] = appStyle
+		}
+		if len(evidence.Examples) > 0 {
+			examples = evidence.Examples[:min(len(evidence.Examples), 3)]
+			fields["user_edit_examples"] = examples
+		}
 	}
 	data, _ := json.Marshal(fields)
 	rule := map[string]string{
@@ -219,6 +250,14 @@ func promptFor(text string, evidence Evidence, mode string, o promptOptions, kee
 			head += "\n" + KeepRule
 		}
 		rule = head + "\n" + rule
+	}
+	if mode != "names" {
+		if appStyle != "" {
+			rule += "\n" + StyleRule
+		}
+		if len(examples) > 0 {
+			rule += "\n" + ExamplesRule
+		}
 	}
 	if o.layout {
 		rule += "\n" + LayoutRule
@@ -488,6 +527,18 @@ func CheckRemote(c Config) error {
 	return nil
 }
 
+// SummarizeStyle asks the configured remote engine to distill recent user edits
+// into a single formatting/style preference sentence.
+func SummarizeStyle(ctx context.Context, c Config, prompt string, k Keychain) (string, error) {
+	if c.Engine != "remote" || CheckRemote(c) != nil || strings.TrimSpace(prompt) == "" {
+		return "", ErrConfig
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	out, _, err := remote(ctx, c, prompt, k)
+	return strings.TrimSpace(out), err
+}
+
 // Levels of the parameters that turn a model's thinking off. Providers
 // differ: OpenAI takes reasoning effort "none", DeepSeek and Volcengine
 // "thinking", Qwen "enable_thinking", vLLM and SGLang chat template
@@ -563,7 +614,11 @@ func send(ctx context.Context, url, key string, body []byte) (*http.Response, er
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+key)
 	client := &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return errors.New("redirect refused") }}
-	return client.Do(req)
+	res, e := client.Do(req)
+	if e == nil {
+		noteWarm(url)
+	}
+	return res, e
 }
 
 // maxReply is the longest edited text accepted, in bytes.

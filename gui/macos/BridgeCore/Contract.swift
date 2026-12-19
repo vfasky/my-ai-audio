@@ -24,14 +24,17 @@ public struct Command: Decodable {
     self = try JSONDecoder().decode(Command.self, from: data)
     guard
       [
-        "warmup", "begin", "start", "pcm", "finish", "cancel", "refine", "insert", "enter",
-        "delete", "clear", "ping", "shutdown", "permissions", "request-permission", "hotkey",
-        "mic-start", "mic-stop",
+        "warmup", "prewarm", "begin", "start", "pcm", "finish", "cancel", "refine", "insert",
+        "enter", "delete", "clear", "ping", "shutdown", "permissions", "request-permission",
+        "hotkey", "mic-start", "mic-stop", "observe-edits", "style-summary",
       ].contains(type), (text?.utf8.count ?? 0) <= BridgeLimits.text, (terms?.count ?? 0) <= 100,
       terms?.allSatisfy({ $0.utf8.count <= 256 }) ?? true
     else { throw BridgeError.invalid }
-    if ["begin", "start", "pcm", "finish", "cancel", "refine", "insert", "mic-start", "mic-stop"]
-      .contains(type),
+    if [
+      "prewarm", "begin", "start", "pcm", "finish", "cancel", "refine", "insert", "mic-start",
+      "mic-stop",
+    ]
+    .contains(type),
       sessionId == nil
     {
       throw BridgeError.invalid
@@ -40,6 +43,12 @@ public struct Command: Decodable {
       throw BridgeError.invalid
     }
     if type == "hotkey", !Modifiers.isValid(name: text ?? "") { throw BridgeError.invalid }
+    if type == "observe-edits", text != "on", text != "off" { throw BridgeError.invalid }
+    if type == "style-summary",
+      (text ?? "").isEmpty || (terms?.count ?? 0) != 1 || (terms?.first ?? "").isEmpty
+    {
+      throw BridgeError.invalid
+    }
   }
   public func pcm() throws -> Data {
     guard let value = payloadBase64, value.count == 856, let data = Data(base64Encoded: value),

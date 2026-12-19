@@ -1,0 +1,5 @@
+/* The name Finder, the Dock, Launchpad, Spotlight and system prompts show.
+   The bundle stays go-voice.app, whose name Info.plist keeps, so that updates
+   replace it in place; see gui/README.md. */
+"CFBundleDisplayName" = "伊言";
+"CFBundleName" = "伊言";

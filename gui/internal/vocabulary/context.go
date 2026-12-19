@@ -6,17 +6,28 @@ import (
 )
 
 // Contextual returns at most 100 recognition hints. Explicit terms keep their
-// lock/weight order; unique replacement targets fill remaining slots.
+// lock/frecency/weight order; unique replacement targets fill remaining slots.
 // Wrong spellings are never injected into recognition or treated as known terms.
 func (s *Store) Contextual(n int) []string {
+	return s.ContextualForApp(n, "")
+}
+
+// ContextualForApp returns at most 100 recognition hints biased toward terms
+// recently and frequently used in appID.
+func (s *Store) ContextualForApp(n int, appID string) []string {
 	n = max(0, min(n, 100))
-	return s.appendTargets(s.Top(n), n)
+	return s.appendTargets(s.TopForApp(n, appID), n)
 }
 
 // CorrectionTerms returns the complete, ranked vocabulary, including unique
 // replacement targets. It is a local retrieval source, not a model prompt.
 func (s *Store) CorrectionTerms() []string {
-	return s.appendTargets(s.ranked(len(s.Terms)), len(s.Terms)+len(s.Replacements))
+	return s.CorrectionTermsForApp("")
+}
+
+// CorrectionTermsForApp returns the complete vocabulary ranked with appID bias.
+func (s *Store) CorrectionTermsForApp(appID string) []string {
+	return s.appendTargets(s.rankedForApp(len(s.Terms), appID), len(s.Terms)+len(s.Replacements))
 }
 
 func (s *Store) appendTargets(out []string, n int) []string {
@@ -40,5 +51,16 @@ func (s *Store) appendTargets(out []string, n int) []string {
 // Snapshot copies the data read by a background correction, so editing/importing
 // the vocabulary on the UI thread cannot change an in-flight operation.
 func (s *Store) Snapshot() Store {
-	return Store{Terms: slices.Clone(s.Terms), Replacements: slices.Clone(s.Replacements), Ignored: slices.Clone(s.Ignored)}
+	terms := slices.Clone(s.Terms)
+	for i := range terms {
+		if len(terms[i].Apps) > 0 {
+			terms[i].Apps = cloneAppUsage(terms[i].Apps)
+		}
+	}
+	return Store{
+		Terms:        terms,
+		Replacements: slices.Clone(s.Replacements),
+		Ignored:      slices.Clone(s.Ignored),
+		Tick:         s.Tick,
+	}
 }

@@ -5,8 +5,8 @@ import (
 	"github.com/vfasky/my-ai-audio/gui/internal/jev"
 )
 
-// jevPresets are providers of Jev the tab fills in with one click; any
-// other System One endpoint can be typed.
+// jevPresets are providers of Jev filled with one click; any other System One
+// endpoint can be typed.
 var jevPresets = []struct {
 	key, label string
 	config     jev.Config
@@ -24,14 +24,17 @@ func jevAccount(c jev.Config) string {
 	return jev.KeyAccount(c)
 }
 
-// judge is the Jev tab of the vocabulary page: Jev decides, with a
-// probability, whether a span that sounds like a term is the term. It
-// runs at TypeSafe or at any provider of its System One API.
+// judge lives inside Settings -> AI 引擎 -> 高级参数 so everyday users never
+// confront an internal model name while power users retain full control.
 func (v *View) judge(c *ui.Context) {
+	pal := palOf(c)
 	s := v.Snapshot
-	group(c, "jev", "", nil, func() {
+	group(c, "jev", "同音词精准校验（Jev）", nil, func() {
 		row(c, "jev-enabled", func() {
-			label(c, "同音词判断")
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, "同音词判断").FontSize(14).FontWeight(550).SingleLine()
+				ui.Text(c, "命中与词库同音的片段时，结合上下文概率判断是否替换").FontSize(12).TextColor(pal.muted).SingleLine()
+			})
 			ui.Switch(c, &v.Jev.Enabled).Label("启用 Jev 词库判断")
 		})
 		row(c, "jev-presets", func() {
@@ -61,11 +64,11 @@ func (v *View) judge(c *ui.Context) {
 		if pill(c, "jev-delete-key", "删除凭据", pillDanger, nil, nil, false) {
 			v.Actions.DeleteJevKey()
 		}
-		ui.Box(c).Grow(1).MinWidth(24).Height(1).Background(colRule)
+		ui.Box(c).Grow(1).MinWidth(24).Height(1).Background(pal.rule)
 		if pill(c, "jev-test", pickText(s.JevTesting, "正在测试…", "测试连接"), pillSecondary, nil, nil, s.JevTesting) {
 			v.Actions.TestJev(v.Jev, v.jevSecret)
 		}
-		if pill(c, "jev-save", "保存设置", pillPrimary, nil, iconArrow, false) {
+		if pill(c, "jev-save", "保存校验设置", pillPrimary, nil, iconArrow, false) {
 			v.Actions.ConfigureJev(v.Jev, v.jevSecret)
 			v.jevSecret = ""
 		}

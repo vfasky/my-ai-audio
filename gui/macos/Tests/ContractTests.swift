@@ -50,6 +50,9 @@ final class ContractTests: XCTestCase {
     XCTAssertEqual(
       try Command(data: Data(#"{"type":"begin","sessionId":3}"#.utf8)).sessionId, 3)
     XCTAssertThrowsError(try Command(data: Data(#"{"type":"begin"}"#.utf8)))
+    XCTAssertEqual(
+      try Command(data: Data(#"{"type":"prewarm","sessionId":4}"#.utf8)).sessionId, 4)
+    XCTAssertThrowsError(try Command(data: Data(#"{"type":"prewarm"}"#.utf8)))
   }
   func testHotkeyAndMicrophoneCommands() throws {
     XCTAssertEqual(
@@ -176,5 +179,29 @@ final class ContractTests: XCTestCase {
     XCTAssertTrue(shouldRestoreClipboard(expected: 2, current: 2, marker: "a", session: "a"))
     XCTAssertFalse(shouldRestoreClipboard(expected: 2, current: 3, marker: "a", session: "a"))
     XCTAssertFalse(shouldRestoreClipboard(expected: 2, current: 2, marker: "b", session: "a"))
+  }
+  func testObserveEditsAndStyleSummaryCommands() throws {
+    XCTAssertEqual(
+      try Command(data: Data(#"{"type":"observe-edits","text":"on"}"#.utf8)).text, "on")
+    XCTAssertEqual(
+      try Command(data: Data(#"{"type":"observe-edits","text":"off"}"#.utf8)).text, "off")
+    XCTAssertThrowsError(
+      try Command(data: Data(#"{"type":"observe-edits","text":"always"}"#.utf8)))
+    let summary = try Command(
+      data: Data(
+        #"{"type":"style-summary","text":"summarize edits","terms":["com.apple.Terminal"]}"#.utf8))
+    XCTAssertEqual(summary.terms, ["com.apple.Terminal"])
+    XCTAssertThrowsError(
+      try Command(data: Data(#"{"type":"style-summary","text":"summarize"}"#.utf8)))
+  }
+  func testEditWindowExtractsEditedSpanIgnoringSurroundingDocument() {
+    let inserted = "今天讨论一言的架构。"
+    let postPaste = "会议纪要：\n今天讨论一言的架构。\n待办事项"
+    guard let win = EditWindow(inserted: inserted, postPasteValue: postPaste) else {
+      return XCTFail("expected EditWindow")
+    }
+    XCTAssertNil(win.extract(from: postPaste))
+    let edited = "会议纪要：\n今天讨论伊言的架构。顺便补一句\n待办事项"
+    XCTAssertEqual(win.extract(from: edited), "今天讨论伊言的架构。顺便补一句")
   }
 }

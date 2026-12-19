@@ -46,6 +46,7 @@ func miniLevels(bins [32]float64) [miniBars]float32 {
 }
 
 func drawMini(p *ui.Painter, r ui.Rect, bins [32]float64, phase string) {
+	pal := palOfPainter(p)
 	const pitch, bar = 3.375, 1.875
 	x0 := r.X + (r.W-(miniBars-1)*pitch-bar)/2
 	cy := r.Y + r.H/2
@@ -57,16 +58,20 @@ func drawMini(p *ui.Painter, r ui.Rect, bins [32]float64, phase string) {
 		const period = 1100 * time.Millisecond
 		head = float32(p.Now().UnixNano()%int64(period))/float32(period)*(miniBars+4) - 2
 	}
+	mid := float32(miniBars / 2)
 	for i := 0; i < miniBars; i++ {
-		h, color := float32(bar), colIdleDot
+		h, color := float32(bar), pal.idleDot
 		switch {
 		case live:
 			h = max(bar, levels[i]*r.H)
-			color = colOrangeDeep.Mix(colOrange, 0.45+0.55*levels[i])
+			cool := pal.waveCoolDeep.Mix(pal.waveCool, 0.35+0.65*levels[i])
+			warm := pal.wavePeakSoft.Mix(pal.wavePeak, 0.40+0.60*levels[i])
+			center := max(0, 1-abs32(float32(i)-mid)/2.6)
+			color = cool.Mix(warm, center*(0.45+0.55*levels[i]))
 		case working:
 			a := max(0, 1-abs32(float32(i)-head)/2.5)
 			h = bar + a*7.5
-			color = colOrangeDeep.Mix(colOrange, a)
+			color = pal.waveCool.Mix(pal.wavePeak, a)
 		}
 		x := x0 + float32(i)*pitch
 		p.Fill(ui.Rect{X: x, Y: cy - h/2, W: bar, H: h}, color, bar/2)
@@ -86,8 +91,8 @@ func hudLine(s Snapshot) string {
 	case "refining":
 		return "AI 润色中…  可直接插入原文"
 	}
-	if s.Status != "" {
-		return s.Status
+	if msg := DisplayStatus(s.Status); msg != "" {
+		return msg
 	}
 	return "等待语音"
 }
@@ -164,13 +169,14 @@ func learnedLine(words []string) string {
 // learned is the capsule after an insertion added new words: a check, the
 // words, and a button that undoes it.
 func (v *View) learned(c *ui.Context, words []string) {
+	pal := palOf(c)
 	ui.Row(c).Attach(ui.AnchorBottom, ui.AnchorBottom).Bottom(10.5).Height(39).Padding(5.25, 5.25, 5.25, 12).Gap(9).
-		Radius(19.5).Background(colHUD).Border(1, ui.RGBA(255, 255, 255, 0.12)).Children(func() {
-		ui.Icon(c, iconCheck).Size(13.5, 13.5).TextColor(colGreen)
-		ui.Text(c, learnedLine(words)).FontSize(12.5).FontWeight(500).SingleLine().MaxWidth(352.5).TextColor(colText)
+		Radius(19.5).Background(pal.hud).Border(1, pal.hudBorder).Shadow(0, 8, 22, 0, pal.popoverShadow).Children(func() {
+		ui.Icon(c, iconCheck).Size(13.5, 13.5).TextColor(pal.green)
+		ui.Text(c, learnedLine(words)).FontSize(12.5).FontWeight(500).SingleLine().MaxWidth(352.5).TextColor(pal.text)
 		undo := ui.ButtonBase(c.Key("hud-undo-learn")).Height(28.5).PaddingX(12).Radius(14.25).Center().Label("撤销")
-		undo.Background(pick(undo.Hovered(), colPillHover, colPill))
-		undo.Children(func() { ui.Text(c, "撤销").FontSize(12).FontWeight(500).TextColor(colSubtle).SingleLine() })
+		undo.Background(pick(undo.Hovered(), pal.pillHover, pal.pill))
+		undo.Children(func() { ui.Text(c, "撤销").FontSize(12).FontWeight(500).TextColor(pal.subtle).SingleLine() })
 		if undo.Clicked() {
 			v.Actions.UndoLearned()
 		}
@@ -208,7 +214,8 @@ func (s *slide) step(w float32, now time.Time) float32 {
 func (v *View) ticker(c *ui.Context, words string) {
 	text := tailText(words, tickerTail)
 	ui.Box(c.Key("hud-ticker")).Size(tickerWidth, 19.5).Label(text).Draw(func(p *ui.Painter, r ui.Rect) {
-		span := ui.Span{Text: text, Size: 12, Weight: 500, Color: colText}
+		pal := palOfPainter(p)
+		span := ui.Span{Text: text, Size: 12, Weight: 500, Color: pal.text}
 		w, h := p.MeasureText(0, span)
 		shown := v.slide.step(w, p.Now())
 		if shown != w {
@@ -218,7 +225,7 @@ func (v *View) ticker(c *ui.Context, words string) {
 			p.RichText(r.X+r.W-shown, r.Y+(r.H-h)/2, 0, span)
 		})
 		if shown > r.W {
-			p.FillGradient(ui.Rect{X: r.X, Y: r.Y, W: 24, H: r.H}, ui.LinearGradient{From: colHUD, To: colHUD.Alpha(0), Angle: 90}, 0)
+			p.FillGradient(ui.Rect{X: r.X, Y: r.Y, W: 24, H: r.H}, ui.LinearGradient{From: pal.hud, To: pal.hud.Alpha(0), Angle: 90}, 0)
 		}
 	})
 }
@@ -226,7 +233,9 @@ func (v *View) ticker(c *ui.Context, words string) {
 // DrawHUD renders the floating dictation capsule. It shares the snapshot of
 // the main window; the app shows its panel without taking the keyboard.
 func (v *View) DrawHUD(c *ui.Context) {
-	c.SetTheme(theme)
+	dark := resolveDark(v.Snapshot.Appearance, c.Theme().Dark)
+	c.SetTheme(themeFor(dark))
+	pal := paletteFor(dark)
 	c.Root().Background(ui.Transparent)
 	s := v.Snapshot
 	ui.Box(c).Fill().Children(func() {
@@ -236,16 +245,16 @@ func (v *View) DrawHUD(c *ui.Context) {
 		}
 		if text := hudPreview(s); text != "" {
 			ui.Box(c).Attach(ui.AnchorBottom, ui.AnchorBottom).Bottom(57).MaxWidth(HUDWidth-30).Padding(9, 15).
-				Radius(16).Background(colHUD).Border(1, ui.RGBA(255, 255, 255, 0.12)).Children(func() {
-				ui.Text(c, tailText(text, previewTail)).FontSize(13.5).LineHeight(1.45).MaxLines(3).TextColor(colText)
+				Radius(18).Background(pal.hud).Border(1, pal.hudBorder).Shadow(0, 8, 22, 0, pal.popoverShadow).Children(func() {
+				ui.Text(c, tailText(text, previewTail)).FontSize(13.5).LineHeight(1.45).MaxLines(3).TextColor(pal.text)
 			})
 		}
 		capsule := ui.Row(c).Attach(ui.AnchorBottom, ui.AnchorBottom).Bottom(10.5).Height(39).Padding(5.25).Gap(7.5).
-			Radius(19.5).Background(colHUD).Border(1, ui.RGBA(255, 255, 255, 0.12))
+			Radius(19.5).Background(pal.hud).Border(1, pal.hudBorder).Shadow(0, 8, 22, 0, pal.popoverShadow)
 		capsule.Children(func() {
 			cancel := ui.ButtonBase(c.Key("hud-cancel")).Size(28.5, 28.5).Radius(14.25).Center().Label("取消").Tooltip("取消  Esc").
-				Border(1, ui.RGBA(255, 255, 255, 0.16)).TextColor(colSubtle)
-			cancel.Background(pick(cancel.Hovered(), colPillHover, colPill))
+				Border(1, pal.hudCancelBorder).TextColor(pal.subtle)
+			cancel.Background(pick(cancel.Hovered(), pal.pillHover, pal.pill))
 			cancel.Children(func() { ui.Icon(c, iconClose).Size(11.25, 11.25) })
 			if cancel.Clicked() && s.SpeechActive {
 				v.Actions.Cancel()
@@ -257,14 +266,14 @@ func (v *View) DrawHUD(c *ui.Context) {
 				v.ticker(c, words)
 			} else {
 				ui.Text(c, hudLine(s)).FontSize(11.25).FontWeight(500).SingleLine().MaxWidth(352.5).
-					TextColor(colMuted).PaddingX(1.5)
+					TextColor(pal.muted).PaddingX(1.5)
 			}
 			commit := ui.ButtonBase(c.Key("hud-commit")).Size(28.5, 28.5).Radius(14.25).Center().Label("立即插入原文").
 				Tooltip("跳过 AI 润色，立即插入").Disabled(!s.CanCommit)
 			if s.CanCommit {
-				commit.Background(pick(commit.Hovered(), ui.Hex("#EBEBEF"), ui.Hex("#FFFFFF"))).TextColor(colCanvas)
+				commit.Background(pick(commit.Hovered(), pal.primaryHover, pal.primaryBg)).TextColor(pal.primaryFg)
 			} else {
-				commit.Background(colPill).TextColor(colFaint)
+				commit.Background(pal.pill).TextColor(pal.faint)
 			}
 			commit.Children(func() { ui.Icon(c, iconCheck).Size(12, 12) })
 			if commit.Clicked() && s.CanCommit {

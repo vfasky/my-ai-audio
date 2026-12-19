@@ -259,11 +259,11 @@ var flashChoice = Choices[3].Config
 // serveFlash answers the whole-recording model with reply, or status.
 func serveFlash(t *testing.T, status int, reply string) *struct {
 	key, model string
-	pcm        []byte
+	mp3        []byte
 } {
 	got := &struct {
 		key, model string
-		pcm        []byte
+		mp3        []byte
 	}{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -276,12 +276,16 @@ func serveFlash(t *testing.T, status int, reply string) *struct {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		got.key, got.model = r.Header.Get("Authorization"), body.Model
-		audio := strings.TrimPrefix(body.Input.Messages[0].Content[0].Audio, "data:audio/wav;base64,")
-		b, _ := base64.StdEncoding.DecodeString(audio)
-		if len(b) < 44 || string(b[:4]) != "RIFF" || string(b[36:40]) != "data" {
-			t.Errorf("not a WAV: %d bytes", len(b))
+		raw := body.Input.Messages[0].Content[0].Audio
+		if !strings.HasPrefix(raw, "data:audio/mpeg;base64,") {
+			t.Errorf("unexpected data uri prefix: %q", raw[:min(32, len(raw))])
+		}
+		audio := strings.TrimPrefix(raw, "data:audio/mpeg;base64,")
+		b, err := base64.StdEncoding.DecodeString(audio)
+		if err != nil || len(b) < 216 || b[0] != 0xFF || b[1] != 0xF3 || b[2] != 0x68 {
+			t.Errorf("not an MP3: len=%d err=%v", len(b), err)
 		} else {
-			got.pcm = b[44:]
+			got.mp3 = b
 		}
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(reply))
@@ -307,8 +311,9 @@ func TestWholeRecordingIsSentOnFinish(t *testing.T) {
 	if e.Type != "final" || e.Text != "你好，世界。" {
 		t.Fatalf("final %+v", e)
 	}
-	if got.key != "Bearer k" || got.model != "qwen3-asr-flash" || len(got.pcm) != 7*640 {
-		t.Fatalf("request %q %q %d", got.key, got.model, len(got.pcm))
+	// 7*640 = 4480 bytes = 2240 samples -> ceil(2240/576) + 1 flush frame = 5 frames * 216 bytes = 1080 bytes.
+	if got.key != "Bearer k" || got.model != "qwen3-asr-flash" || len(got.mp3) != 5*216 {
+		t.Fatalf("request %q %q %d", got.key, got.model, len(got.mp3))
 	}
 	if flashChoice.Streaming() || !fun.Streaming() || Choices[0].Config.Streaming() {
 		t.Fatal("streaming")

@@ -184,3 +184,88 @@ func TestImportMergesAndSkips(t *testing.T) {
 		}
 	}
 }
+
+func TestCorrectNoMatchZeroAllocations(t *testing.T) {
+	s := Defaults()
+	const sample = "今天下午三点我们在会议室讨论产品架构和性能优化方案"
+	if got := s.Correct(sample); got != sample {
+		t.Fatalf("unexpected change: %q", got)
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = s.Correct(sample)
+	})
+	if allocs != 0 {
+		t.Fatalf("Correct allocated %.1f objects on no-match path; want 0", allocs)
+	}
+}
+
+func TestLearnCorrectionUnlearnsAutoMistakesUpsertsAndHandlesCaseOnly(t *testing.T) {
+	s := Store{}
+	// Simulate misheard names that automatic learning previously picked up.
+	s.Learn([]string{"孙立昌", "Asopic"})
+	_ = s.Put(Term{Term: "伊智", Source: "manual", Weight: 50}, false)
+
+	if err := s.LearnCorrection("孙立昌", "SiliconFlow"); err != nil {
+		t.Fatalf("LearnCorrection single word: %v", err)
+	}
+	if err := s.LearnCorrection("As Asopic", "Anthropic"); err != nil {
+		t.Fatalf("LearnCorrection multi-word: %v", err)
+	}
+	for _, term := range s.Terms {
+		if term.Term == "孙立昌" || term.Term == "Asopic" {
+			t.Fatalf("auto-learned mistake still in Terms: %+v", s.Terms)
+		}
+	}
+	if got := s.Correct("现在连的是孙立昌，比如说 As Asopic 呀"); got != "现在连的是SiliconFlow，比如说 Anthropic 呀" {
+		t.Fatalf("Correct after LearnCorrection = %q", got)
+	}
+
+	// Re-correcting the same source updates the replacement target in place.
+	created := s.Replacements[0].CreatedAt
+	if err := s.LearnCorrection("孙立昌", "硅基流动"); err != nil {
+		t.Fatalf("LearnCorrection update: %v", err)
+	}
+	if len(s.Replacements) != 2 || s.Replacements[0].To != "硅基流动" || s.Replacements[0].CreatedAt != created {
+		t.Fatalf("expected in-place update: %+v", s.Replacements)
+	}
+
+	// Case-only fix becomes a preferred vocabulary term rather than failing PutReplacement.
+	if err := s.LearnCorrection("openai", "OpenAI"); err != nil {
+		t.Fatalf("LearnCorrection case-only: %v", err)
+	}
+	foundCaseTerm := false
+	for _, term := range s.Terms {
+		if term.Term == "OpenAI" && term.Source == "correction" {
+			foundCaseTerm = true
+		}
+	}
+	if !foundCaseTerm {
+		t.Fatalf("case-only correction term missing: %+v", s.Terms)
+	}
+
+	// Manually added terms remain protected from becoming replacement sources.
+	if err := s.LearnCorrection("伊智", "一致"); !errors.Is(err, ErrReplacementIsTerm) {
+		t.Fatalf("expected ErrReplacementIsTerm for manual term, got %v", err)
+	}
+}
+
+func TestReplaceSpanExactTrimmedAndRepeat(t *testing.T) {
+	const sentence = "现在连的是孙立昌，我昨晚试了一下孙立昌。"
+	// Exact token span + replaceAll updates both occurrences.
+	next, from, ok := ReplaceSpan(sentence, 5, 8, "孙立昌", "SiliconFlow", true)
+	if !ok || from != "孙立昌" || next != "现在连的是SiliconFlow，我昨晚试了一下SiliconFlow。" {
+		t.Fatalf("exact replaceAll: ok=%v from=%q next=%q", ok, from, next)
+	}
+
+	// One-off correction (replaceAll=false) updates only the clicked occurrence.
+	next, from, ok = ReplaceSpan(sentence, 5, 8, "孙立昌", "SiliconFlow", false)
+	if !ok || from != "孙立昌" || next != "现在连的是SiliconFlow，我昨晚试了一下孙立昌。" {
+		t.Fatalf("single occurrence: ok=%v from=%q next=%q", ok, from, next)
+	}
+
+	// User trims an over-merged span ("是孙立昌" -> "孙立昌") in the popover input.
+	next, from, ok = ReplaceSpan(sentence, 4, 8, "孙立昌", "SiliconFlow", false)
+	if !ok || from != "孙立昌" || next != "现在连的是SiliconFlow，我昨晚试了一下孙立昌。" {
+		t.Fatalf("trimmed span: ok=%v from=%q next=%q", ok, from, next)
+	}
+}

@@ -44,6 +44,48 @@ export CGO_CFLAGS="${CGO_CFLAGS:--O2 -g} -mmacosx-version-min=$MACOSX_DEPLOYMENT
 export CGO_CXXFLAGS="${CGO_CXXFLAGS:--O2 -g} -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
 export CGO_LDFLAGS="${CGO_LDFLAGS:--O2 -g} -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
 # Never replace an unknown directory: this build owns and removes its staging only.
+# If a previous build.sh crashed or received SIGKILL, reclaim staging only when
+# its recorded owner PID is gone and every entry matches known staged artifacts.
+staging_owner="build/.staging-pid"
+is_staged_firmware_dir() (
+  [[ -d firmware && ! -L firmware ]] || return 1
+  shopt -s nullglob dotglob
+  for entry in firmware/*; do
+    [[ ! -L "$entry" && -f "$entry" ]] || return 1
+    case "${entry#firmware/}" in
+      go-voice-app.bin|manifest.json|manifest.json.*.tmp) ;;
+      *) return 1 ;;
+    esac
+  done
+)
+is_staged_jieba_dir() (
+  [[ -d resources/jieba && ! -L resources/jieba ]] || return 1
+  shopt -s nullglob dotglob
+  for entry in resources/jieba/*; do
+    [[ ! -L "$entry" && -f "$entry" ]] || return 1
+    case "${entry#resources/jieba/}" in
+      jieba.dict.utf8|hmm_model.utf8|user.dict.utf8|idf.utf8|stop_words.utf8) ;;
+      *) return 1 ;;
+    esac
+  done
+)
+reclaim_stale_staging() {
+  [[ -f "$staging_owner" && ! -L "$staging_owner" ]] || return 0
+  local owner_pid=""
+  IFS= read -r owner_pid < "$staging_owner" || true
+  [[ "$owner_pid" =~ ^[0-9]+$ ]] || return 0
+  kill -0 "$owner_pid" 2>/dev/null && return 0
+  if [[ -e firmware || -L firmware ]]; then
+    is_staged_firmware_dir || return 0
+  fi
+  if [[ -e resources/jieba || -L resources/jieba ]]; then
+    is_staged_jieba_dir || return 0
+  fi
+  [[ ! -d firmware ]] || rm -r -- firmware
+  [[ ! -d resources/jieba ]] || rm -r -- resources/jieba
+  rm -f -- "$staging_owner"
+}
+reclaim_stale_staging
 if [[ -e firmware || -L firmware ]]; then
   echo 'Remove the existing gui/firmware staging directory before building.' >&2
   exit 1
@@ -54,12 +96,14 @@ if [[ -e resources/jieba || -L resources/jieba ]]; then
 fi
 native_staging=""
 debug_staging=""
-mkdir firmware
 cleanup_staging() {
-  rm -r -- firmware
-  if [[ -d resources/jieba ]]; then
+  if [[ -d firmware && ! -L firmware ]]; then
+    rm -r -- firmware
+  fi
+  if [[ -d resources/jieba && ! -L resources/jieba ]]; then
     rm -r -- resources/jieba
   fi
+  rm -f -- "$staging_owner"
   if [[ -n "${native_staging:-}" && -d "$native_staging" ]]; then
     rm -r -- "$native_staging"
   fi
@@ -68,6 +112,10 @@ cleanup_staging() {
   fi
 }
 trap cleanup_staging EXIT
+trap 'exit 130' INT TERM HUP QUIT
+mkdir -p build
+printf '%s\n' "$$" > "$staging_owner"
+mkdir firmware
 # Resolve dictionaries from the exact go.mod version, then ship them as app
 # resources. Runtime must not depend on a developer's module-cache paths.
 go mod download github.com/yanyiwu/gojieba
@@ -177,7 +225,6 @@ start_app() {
   echo 'go-voice did not start; see build/dev.log' >&2
 }
 trap 'stop_app; cleanup_staging' EXIT
-trap 'exit 130' INT TERM
 
 stop_app
 build_app

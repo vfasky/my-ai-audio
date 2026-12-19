@@ -139,7 +139,7 @@ final class Central: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private var stdinBuffer = Data()
   private var stdinReaderInstalled = false
   private var terminationSources = [DispatchSourceSignal]()
-  private var parentWatchdog: DispatchSourceTimer?
+  private var parentWatchdog: (any DispatchSourceProcess)?
   private let launchParentPid = getppid()
   private var connectionEpoch: UInt64 = 0
   // This pin is intentionally process-local. MyGo persists the user's explicit
@@ -176,18 +176,19 @@ final class Central: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       terminationSources.append(source)
     }
 
-    let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
-    timer.schedule(
-      deadline: .now() + .milliseconds(250),
-      repeating: .milliseconds(250),
-      leeway: .milliseconds(100)
+    let procSource = DispatchSource.makeProcessSource(
+      identifier: launchParentPid,
+      eventMask: .exit,
+      queue: .global(qos: .userInitiated)
     )
-    timer.setEventHandler { [weak self] in
-      guard let self, getppid() != self.launchParentPid else { return }
-      self.requestShutdown()
+    procSource.setEventHandler { [weak self] in
+      self?.requestShutdown()
     }
-    timer.resume()
-    parentWatchdog = timer
+    procSource.resume()
+    parentWatchdog = procSource
+    if getppid() != launchParentPid {
+      requestShutdown()
+    }
   }
 
   private func requestShutdown() {
@@ -217,14 +218,19 @@ final class Central: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       shutdown()
       return
     }
-    while let newline = stdinBuffer.firstIndex(of: 10) {
-      let line = Data(stdinBuffer[..<newline])
-      stdinBuffer.removeSubrange(...newline)
+    var cursor = stdinBuffer.startIndex
+    while !shuttingDown, cursor < stdinBuffer.endIndex,
+          let newline = stdinBuffer[cursor...].firstIndex(of: 10) {
+      let line = Data(stdinBuffer[cursor..<newline])
+      cursor = stdinBuffer.index(after: newline)
       guard line.count <= maxControlMessageBytes else {
         emit(["type": "diagnostic", "level": "warn", "message": "Helper command line too long"])
         continue
       }
       handleCommandLine(line)
+    }
+    if !shuttingDown, cursor > stdinBuffer.startIndex, cursor <= stdinBuffer.endIndex {
+      stdinBuffer.removeSubrange(stdinBuffer.startIndex..<cursor)
     }
     if stdinBuffer.count > maxHelperLineBytes {
       shutdown()

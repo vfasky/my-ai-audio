@@ -15,12 +15,15 @@ import (
 	"github.com/vfasky/my-ai-audio/gui/internal/firmware"
 	"github.com/vfasky/my-ai-audio/gui/internal/hotkey"
 	"github.com/vfasky/my-ai-audio/gui/internal/jev"
+	"github.com/vfasky/my-ai-audio/gui/internal/learning"
 	"github.com/vfasky/my-ai-audio/gui/internal/permission"
+	"github.com/vfasky/my-ai-audio/gui/internal/phonetics"
 	"github.com/vfasky/my-ai-audio/gui/internal/platform/bridge"
 	"github.com/vfasky/my-ai-audio/gui/internal/platform/filelock"
 	"github.com/vfasky/my-ai-audio/gui/internal/platform/keychain"
 	"github.com/vfasky/my-ai-audio/gui/internal/protocol"
 	"github.com/vfasky/my-ai-audio/gui/internal/refinement"
+	"github.com/vfasky/my-ai-audio/gui/internal/segmentation"
 	appui "github.com/vfasky/my-ai-audio/gui/internal/ui"
 	"github.com/vfasky/my-ai-audio/gui/internal/vocabulary"
 	"github.com/vfasky/my-ai-audio/gui/internal/wordlists"
@@ -46,20 +49,45 @@ type settings struct {
 	Hotkey string `json:"hotkey"`
 	// LearnOff stops adding new words of dictations to the vocabulary.
 	LearnOff bool `json:"learn_off,omitempty"`
+	// EditLearnOff disables the 10-second post-paste Accessibility edit observer.
+	EditLearnOff bool `json:"edit_learn_off,omitempty"`
+	// OnlineHotwords opts into sending top personal vocabulary terms to online ASR.
+	OnlineHotwords bool `json:"online_hotwords,omitempty"`
+	// Appearance is "system", "light", or "dark".
+	Appearance string `json:"appearance,omitempty"`
 }
+type mainWindow interface {
+	Show()
+	Hide()
+	Restore()
+	Focus()
+	SetAlwaysOnTop(bool)
+	IsVisible() bool
+	IsMinimized() bool
+}
+
 type application struct {
 	ctx               context.Context
 	stop              context.CancelFunc
 	window            *mygo.Window
+	testWindow        mainWindow
 	view              appui.View
 	coordinator       device.Coordinator
 	installer         *firmware.Process
 	installState      firmware.State
 	installPaths      firmware.Paths
+	installerStarting bool
+	installerTried    bool
 	bluetooth, speech *bridge.Process
 	config            settings
 	store             vocabulary.Store
+	learning          learning.Store
 	directory         string
+	currentAppID      string
+	currentAppName    string
+	sessionAppID      string
+	sessionAppName    string
+	observeEditsSent  string
 	subscribed        bool
 	hello             *protocol.Control
 	quitting          bool
@@ -86,11 +114,13 @@ type application struct {
 	// atLogin: the system started go-voice at login, so it stays in the
 	// menu bar unless the onboarding needs the window.
 	atLogin bool
-	// live is set on the UI thread when a session is active, so the tick
-	// goroutine can skip posting while idle.
-	live   atomic.Bool
-	inPost bool
-	paint  paintKind
+	// live is set on the UI thread when a session is active, so the session
+	// timer goroutine sleeps completely while idle.
+	live         atomic.Bool
+	bleStreaming atomic.Bool
+	liveWake     chan struct{}
+	inPost       bool
+	paint        paintKind
 	// hotkeyLock is held while this copy of go-voice watches the hotkey:
 	// the debug and release builds share the settings, and both recording
 	// one hold would insert it twice. hotkeySent is the chord SpeechBridge
@@ -104,7 +134,9 @@ type application struct {
 	aiTermsID uint32
 	aiTermsOK bool
 	// history keeps the dictations of the last days.
-	history *dictations
+	history         *dictations
+	statusUntil     time.Time
+	lastCoordStatus string
 }
 
 type paintKind uint8
@@ -122,41 +154,58 @@ func Run(icon, logo, tray []byte) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	a := &application{ctx: ctx, stop: cancel, config: settings{Refinement: refinement.Default()}, permissions: permission.Set{}}
-	// The interface is designed dark only; keep the window chrome in step.
-	mygo.Theme.SetSource(mygo.ThemeDark)
-	// A menu-bar app: no Dock icon (LSUIElement in mygo.json from launch),
-	// and closing the window keeps it running in the menu bar.
+	a := &application{
+		ctx: ctx, stop: cancel,
+		config:      settings{Refinement: refinement.Default()},
+		permissions: permission.Set{},
+		liveWake:    make(chan struct{}, 1),
+	}
+	// Start without a Dock icon (LSUIElement in mygo.json) so login-item
+	// launches stay quietly in the menu bar; show the Dock icon whenever an
+	// app window is open or minimized, and hide it again when closed.
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 	mygo.App.OnWindowAllClosed(func() {})
+	// Keep the main window and any auxiliary app window (such as the native
+	// updater window) floating above normal windows while visible, and keep
+	// the Dock icon aligned with non-panel window visibility.
+	mygo.App.OnWindowCreated(func(w *mygo.Window) {
+		if !w.IsPanel() {
+			w.SetAlwaysOnTop(true)
+			w.OnShow(a.syncDock)
+			w.OnHide(a.syncDock)
+			w.OnClosed(a.syncDock)
+		}
+	})
+	mygo.App.OnActivate(func(_ bool) { a.showMain() })
+	mygo.App.OnSecondInstance(func(_ []string, _ string) { a.showMain() })
 	// Signed updates in MyGo's native update window: a daily background
 	// check, release notes, download and relaunch. Only release builds with
 	// the update feed and public key of mygo.json update themselves
 	// (docs/updates.md); debug builds never do.
 	mygo.Use(updaterui.New(updater.Options{Language: "zh-Hans", Icon: icon}))
 	mygo.App.WhenReady(func() {
+		mygo.App.SetMenu(appMenu())
 		if bitmap, err := nativeui.DecodeBitmap(logo); err == nil {
 			a.view.AppIcon = bitmap
 		}
 		a.atLogin = mygo.App.WasOpenedAtLogin()
 		a.initialize()
-		a.window = mygo.NewWindow(mygo.WindowOptions{
-			Title: "伊言", Width: 1120, Height: 840, MinWidth: 920, MinHeight: 660, Hidden: a.atLogin,
-			TitleBarStyle: mygo.TitleBarHiddenInset, TitleBarHeight: appui.TitleBarHeight,
-			BackgroundColor: "#0A0A0A",
-			Content:         nativeui.View(a.view.Draw),
-		})
+		if !a.atLogin {
+			setDockVisible(true)
+		}
+		a.window = mygo.NewWindow(mainWindowOptions(a.atLogin, nativeui.View(a.view.Draw)))
 		// Hide rather than close, except while quitting: a prevented close
-		// would cancel the quit.
+		// would cancel the quit. Closing hides the window and removes the
+		// Dock icon, while minimizing keeps the window in the Dock.
 		a.window.OnClose(func(e *mygo.CloseEvent) {
 			if a.quitting {
 				return
 			}
 			e.PreventDefault()
-			a.window.Hide()
+			a.closeMain()
 		})
 		if !a.atLogin {
-			mygo.App.Focus()
+			a.window.Focus()
 		}
 		a.startTray(tray)
 		// The capsule is drawn without a shadow, and the panel has none either:
@@ -230,20 +279,120 @@ func (a *application) trayMenu() *mygo.Menu {
 		{Label: "退出 伊言", Accelerator: "CmdOrCtrl+Q", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }},
 	})
 }
-func (a *application) showMain() {
-	if a.window == nil {
-		return
-	}
-	a.readLoginItem()
-	a.window.Show()
-	mygo.App.Focus()
+func appMenu() *mygo.Menu {
+	return mygo.NewMenu([]*mygo.MenuItem{
+		{Role: mygo.RoleAppMenu},
+		{Role: mygo.RoleFileMenu},
+		{Role: mygo.RoleEditMenu},
+		{Role: mygo.RoleViewMenu},
+		{Role: mygo.RoleWindowMenu},
+	})
 }
 
-// The system's login item of go-voice; tests replace them.
+func mainWindowOptions(atLogin bool, content mygo.Content) mygo.WindowOptions {
+	return mygo.WindowOptions{
+		Title: "伊言", Width: 1120, Height: 840, MinWidth: 920, MinHeight: 660, Hidden: atLogin,
+		AlwaysOnTop:     true,
+		TitleBarStyle:   mygo.TitleBarHiddenInset,
+		TitleBarHeight:  appui.TitleBarHeight,
+		BackgroundColor: "light-dark(#EFF3FA, #0A0D16)",
+		Content:         content,
+	}
+}
+
+func (a *application) mainWin() mainWindow {
+	if a.testWindow != nil {
+		return a.testWindow
+	}
+	if a.window != nil {
+		return a.window
+	}
+	return nil
+}
+
+func (a *application) syncDock() {
+	if a.quitting {
+		return
+	}
+	visible := hasVisibleAppWindow()
+	if !visible {
+		if w := a.mainWin(); w != nil && w.IsVisible() {
+			visible = true
+		}
+	}
+	setDockVisible(visible)
+}
+
+func (a *application) closeMain() {
+	if w := a.mainWin(); w != nil {
+		w.Hide()
+	}
+	a.stopIdleInstaller()
+	a.syncDock()
+}
+
+func (a *application) showMain() {
+	w := a.mainWin()
+	if w == nil {
+		return
+	}
+	a.readLoginItemAsync()
+	if len(a.permissions.Missing()) > 0 || (hotkey.Enabled(a.config.Hotkey) && a.permissions[permission.Microphone] != permission.Granted) {
+		a.queryPermissions()
+	}
+	setDockVisible(true)
+	w.SetAlwaysOnTop(true)
+	w.Show()
+	w.Restore()
+	w.Focus()
+}
+
+// The system's login item, appearance, and Dock tile of go-voice; tests replace them.
 var (
 	setOpenAtLogin = func(open bool) error { return mygo.App.SetOpenAtLogin(open) }
 	openAtLogin    = func() bool { return mygo.App.OpenAtLogin() }
+	setThemeSource = func(s mygo.ThemeSource) { mygo.Theme.SetSource(s) }
+	setDockVisible = func(visible bool) {
+		if visible {
+			if mygo.App.ActivationPolicy() != mygo.ActivationPolicyRegular {
+				mygo.App.Dock.Show()
+			}
+			return
+		}
+		if mygo.App.ActivationPolicy() != mygo.ActivationPolicyAccessory {
+			mygo.App.Dock.Hide()
+		}
+	}
+	hasVisibleAppWindow = func() bool {
+		for _, w := range mygo.Windows() {
+			if !w.IsPanel() && !w.IsDestroyed() && w.IsVisible() {
+				return true
+			}
+		}
+		return false
+	}
 )
+
+func (a *application) applyAppearance() {
+	switch appui.NormalizeAppearance(a.config.Appearance) {
+	case appui.AppearanceLight:
+		setThemeSource(mygo.ThemeLight)
+	case appui.AppearanceDark:
+		setThemeSource(mygo.ThemeDark)
+	default:
+		setThemeSource(mygo.ThemeSystem)
+	}
+}
+
+func (a *application) setAppearance(mode string) {
+	a.config.Appearance = appui.NormalizeAppearance(mode)
+	a.saveSettings()
+	a.applyAppearance()
+	a.refresh()
+	if a.hud != nil && a.hudShown {
+		a.hud.Invalidate()
+	}
+}
 
 const loginItemsURL = "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
 
@@ -261,8 +410,22 @@ func (a *application) setLoginItem(open bool) {
 // readLoginItem catches up with changes made in System Settings, such as
 // allowing a login item that waited for approval.
 func (a *application) readLoginItem() {
+	a.applyLoginItem(openAtLogin())
+}
+
+func (a *application) readLoginItemAsync() {
+	if a.window == nil {
+		a.readLoginItem()
+		return
+	}
+	go func() {
+		open := openAtLogin()
+		a.post(func() { a.applyLoginItem(open) })
+	}()
+}
+
+func (a *application) applyLoginItem(open bool) {
 	s := &a.view.Snapshot
-	open := openAtLogin()
 	changed := s.OpenAtLogin != open
 	s.OpenAtLogin = open
 	if s.LoginApproval && s.OpenAtLogin {
@@ -305,6 +468,10 @@ func loginMessage(open bool, err error) (string, bool) {
 // update itself.
 func (a *application) checkForUpdates() {
 	mygo.App.Focus()
+	var parent *mygo.Window
+	if a.window != nil && a.window.IsVisible() && !a.window.IsMinimized() {
+		parent = a.window
+	}
 	// Enabled probes the install location, and Message is modal: keep both
 	// off the main thread.
 	go func() {
@@ -313,6 +480,7 @@ func (a *application) checkForUpdates() {
 			return
 		}
 		_, _ = mygo.Dialog.Message(mygo.MessageOptions{
+			Parent:  parent,
 			Type:    mygo.MessageInfo,
 			Title:   "检查更新",
 			Message: "此版本无法自动更新",
@@ -363,14 +531,14 @@ func (a *application) initialize() {
 	a.installState = firmware.Initial()
 	base, e := os.UserConfigDir()
 	if e != nil {
-		a.view.Snapshot.Status = "Application support unavailable"
+		a.setStatus("无法访问应用数据目录")
 		base = ""
 	}
 	a.directory = filepath.Join(base, "MyGo-GoVoice")
 	vocabularyPath := filepath.Join(a.directory, "vocabulary.json")
 	a.store, e = vocabulary.Load(vocabularyPath)
 	if e != nil {
-		a.view.Snapshot.Status = "Vocabulary load failed"
+		a.setStatus("词库加载失败")
 	} else if _, statErr := os.Stat(vocabularyPath); os.IsNotExist(statErr) {
 		// First run: start from the vocabulary that ships with the app.
 		a.store = vocabulary.Defaults()
@@ -381,14 +549,28 @@ func (a *application) initialize() {
 			a.config = s
 		}
 	}
+	if ls, err := learning.Load(filepath.Join(a.directory, "learning.json")); err == nil {
+		a.learning = ls
+	}
 	a.loadHistory()
 	a.config.ASR = asr.Normalize(a.config.ASR)
 	a.config.Jev = jev.Normalize(a.config.Jev)
 	a.config.Hotkey = hotkey.Normalize(a.config.Hotkey)
+	a.config.Appearance = appui.NormalizeAppearance(a.config.Appearance)
+	a.applyAppearance()
 	a.applyASR()
-	a.readLoginItem()
+	a.readLoginItemAsync()
+	a.initInstallerMetaAsync()
+	go func() {
+		_ = phonetics.Warmup()
+		_ = segmentation.Warmup()
+	}()
 	a.view.Actions = appui.Actions{
+		EnsureInstaller: a.ensureInstaller,
 		FirmwareScan: func() {
+			if a.installer == nil && !a.installerTried {
+				a.ensureInstaller()
+			}
 			if a.installState.Scan() {
 				a.sendInstaller(firmware.Request{Type: "scan"})
 				a.refresh()
@@ -440,12 +622,12 @@ func (a *application) initialize() {
 		RequestPermission: a.requestPermission,
 		OpenSettings: func(n permission.Name) {
 			if e := mygo.Shell.OpenExternal(permission.SettingsURL(n)); e != nil {
-				a.view.Snapshot.Status = "无法打开系统设置"
+				a.setStatus("无法打开系统设置")
 			}
 		},
 		Put: func(previous string, t vocabulary.Term) {
 			if e := a.store.Update(previous, t); e != nil {
-				a.view.Snapshot.Status = vocabularyError(e)
+				a.setStatus(vocabularyError(e))
 			} else {
 				a.saveVocabulary()
 			}
@@ -454,7 +636,7 @@ func (a *application) initialize() {
 		Delete: func(term string) { _ = a.store.Delete(term, false); a.saveVocabulary(); a.refresh() },
 		PutReplacement: func(previous string, r vocabulary.Replacement) {
 			if e := a.store.PutReplacement(previous, r); e != nil {
-				a.view.Snapshot.Status = vocabularyError(e)
+				a.setStatus(vocabularyError(e))
 			} else {
 				a.saveVocabulary()
 			}
@@ -468,16 +650,48 @@ func (a *application) initialize() {
 			a.saveSettings()
 			a.refresh()
 		},
+		SetEditLearn: func(on bool) {
+			a.config.EditLearnOff = !on
+			a.saveSettings()
+			a.applyEditObservation()
+			a.refresh()
+		},
+		SetOnlineHotwords: func(on bool) {
+			a.config.OnlineHotwords = on
+			a.saveSettings()
+			a.refresh()
+		},
+		PutAppProfile: func(p learning.AppProfile) {
+			if err := a.learning.PutAppProfile(p); err != nil {
+				a.setStatus("应用文风规则无效，未保存")
+			} else {
+				a.saveLearning()
+			}
+			a.refresh()
+		},
+		ToggleAppProfile: func(appID string, enabled bool) {
+			a.learning.SetAppProfileEnabled(appID, enabled)
+			a.saveLearning()
+			a.refresh()
+		},
+		DeleteAppProfile: func(appID string) {
+			a.learning.DeleteAppProfile(appID)
+			a.saveLearning()
+			a.refresh()
+		},
 		Quit:           func() { mygo.App.Quit() },
 		SetOpenAtLogin: a.setLoginItem,
+		SetAppearance:  a.setAppearance,
 		OpenLoginItems: func() {
 			if e := mygo.Shell.OpenExternal(loginItemsURL); e != nil {
-				a.view.Snapshot.Status = "无法打开系统设置"
+				a.setStatus("无法打开系统设置")
 			}
 		},
 		ConfigurePacks:   a.configurePacks,
 		DeleteHistory:    a.deleteHistory,
 		ClearHistory:     a.clearHistory,
+		CorrectHistory:   a.correctHistory,
+		DismissStatus:    func() { a.clearStatus(); a.mark(paintView); a.flush() },
 		SetHotkey:        a.setHotkey,
 		ExportVocabulary: a.exportVocabulary,
 		ConfigureASR:     a.configureASR,
@@ -652,7 +866,7 @@ func ctxOrBackground(ctx context.Context) context.Context {
 }
 func (a *application) saveSettings() {
 	if a.writeSettings() != nil {
-		a.view.Snapshot.Status = "保存设置失败"
+		a.setStatus("保存设置失败")
 	}
 }
 
@@ -669,8 +883,19 @@ func (a *application) writeSettings() error {
 	return os.Rename(tmp, filepath.Join(a.directory, "settings.json"))
 }
 func (a *application) saveVocabulary() {
+	if a.directory == "" {
+		return
+	}
 	if e := a.store.Save(filepath.Join(a.directory, "vocabulary.json")); e != nil {
-		a.view.Snapshot.Status = "Vocabulary save failed"
+		a.setStatus("词库保存失败")
+	}
+}
+func (a *application) saveLearning() {
+	if a.directory == "" {
+		return
+	}
+	if e := a.learning.Save(filepath.Join(a.directory, "learning.json")); e != nil {
+		a.setStatus("学习数据保存失败")
 	}
 }
 func (a *application) refresh() {
@@ -682,6 +907,9 @@ func (a *application) syncCatalog() {
 	s.Terms = append([]vocabulary.Term(nil), a.store.Terms...)
 	s.Packs = a.config.Packs
 	s.Replacements = append([]vocabulary.Replacement(nil), a.store.Replacements...)
+	s.AppProfiles = append([]learning.AppProfile(nil), a.learning.AppProfiles...)
+	s.CurrentAppID = a.currentAppID
+	s.CurrentAppName = a.currentAppName
 	s.Permissions = make(permission.Set, len(a.permissions))
 	for n, st := range a.permissions {
 		s.Permissions[n] = st
@@ -703,13 +931,80 @@ func (a *application) syncSession() {
 	s.ASR = a.config.ASR
 	s.Jev = a.config.Jev
 	s.Hotkey = a.config.Hotkey
+	s.Appearance = a.config.Appearance
 	s.Learn = !a.config.LearnOff
+	s.EditLearn = !a.config.EditLearnOff
+	s.OnlineHotwords = a.config.OnlineHotwords
 	s.CanCommit = c.CanCommit()
 	s.Limit, s.Limited = c.LimitDuration(), c.Limited
-	if c.Status != "" {
-		s.Status = c.Status
+	if c.Status != a.lastCoordStatus {
+		a.lastCoordStatus = c.Status
+		if msg := appui.DisplayStatus(c.Status); msg != "" {
+			a.setStatus(msg)
+		}
 	}
-	a.live.Store(c.Active)
+	a.setLiveState(c.Active, c.Stream != nil)
+}
+
+const statusLinger = 4 * time.Second
+
+func (a *application) clearStatus() {
+	a.lastCoordStatus = ""
+	a.statusUntil = time.Time{}
+	a.view.Snapshot.Status = ""
+}
+
+func (a *application) setStatus(raw string) {
+	msg := appui.DisplayStatus(raw)
+	a.view.Snapshot.Status = msg
+	if msg == "" {
+		a.statusUntil = time.Time{}
+		return
+	}
+	a.statusUntil = time.Now().Add(statusLinger)
+	deadline := a.statusUntil
+	if a.window != nil {
+		time.AfterFunc(statusLinger+50*time.Millisecond, func() {
+			a.post(func() {
+				a.expireStatus(time.Now(), deadline)
+			})
+		})
+	}
+}
+
+func (a *application) expireStatus(now, deadline time.Time) {
+	if a.statusUntil.IsZero() || (!deadline.IsZero() && a.statusUntil != deadline) || now.Before(a.statusUntil) {
+		return
+	}
+	a.statusUntil = time.Time{}
+	if a.view.Snapshot.Status != "" {
+		a.view.Snapshot.Status = ""
+		a.mark(paintView)
+	}
+}
+
+func joinStatus(note, status string) string {
+	n := strings.TrimSpace(note)
+	s := appui.DisplayStatus(status)
+	switch {
+	case n == "":
+		return s
+	case s == "":
+		return n
+	default:
+		return n + " " + s
+	}
+}
+
+func (a *application) setLiveState(active, bleStream bool) {
+	a.bleStreaming.Store(active && bleStream)
+	was := a.live.Swap(active)
+	if active && !was && a.liveWake != nil {
+		select {
+		case a.liveWake <- struct{}{}:
+		default:
+		}
+	}
 }
 func (a *application) present() {
 	if a.window != nil && a.window.IsVisible() {
@@ -800,8 +1095,11 @@ func (a *application) undoLearned() {
 	if len(a.view.Snapshot.Learned) == 0 {
 		return
 	}
-	a.store.Unlearn(a.view.Snapshot.Learned)
+	words := append([]string(nil), a.view.Snapshot.Learned...)
+	a.store.Unlearn(words)
+	a.learning.RollbackTerms(words)
 	a.saveVocabulary()
+	a.saveLearning()
 	a.hideHUD()
 	a.refresh()
 }
@@ -821,7 +1119,8 @@ func (a *application) showHUD() {
 // session's reason.
 func (a *application) flashHUD(reason string) {
 	a.coordinator.Status = reason
-	a.view.Snapshot.Status = reason
+	a.lastCoordStatus = reason
+	a.setStatus(reason)
 	a.hudUntil = time.Time{}
 	a.showHUD()
 	a.mark(paintSession)
@@ -850,89 +1149,231 @@ func (a *application) bindEscape(on bool) {
 		a.escapeSet = false
 	}
 }
-func nativePath(name string) string {
-	exe, _ := os.Executable()
+func nativePath(exe, name string) string {
 	return filepath.Join(filepath.Dir(exe), "..", "Resources", "native", name+".app", "Contents", "MacOS", name)
 }
-func (a *application) startNative() {
-	a.startInstaller()
-	var e error
-	a.speech, e = bridge.Start(a.ctx, nativePath("SpeechBridge"), func(event bridge.Event) { a.post(func() { a.onSpeech(event) }) })
-	if e != nil {
-		a.view.Snapshot.Status = "SpeechBridge failed to launch"
-		return
-	}
-	a.bluetooth, e = bridge.Start(a.ctx, nativePath("BluetoothHelper"), func(event bridge.Event) { a.post(func() { a.onBluetooth(event) }) })
-	if e != nil {
-		a.view.Snapshot.Status = "BluetoothHelper failed to launch"
-		return
-	}
-	if a.config.Peripheral != "" {
-		a.sendBluetooth(map[string]any{"type": "set-preferred-device", "deviceId": a.config.Peripheral})
-	}
-	a.sendSpeech(map[string]any{"type": "warmup"})
-	a.applyHotkey()
-	a.queryPermissions()
+
+func (a *application) initInstallerMetaAsync() {
 	go func() {
-		// Grants change in System Settings without telling the app: re-read
-		// them while any is missing, so the onboarding updates on its own.
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-a.ctx.Done():
-				return
-			case <-ticker.C:
-				a.post(func() {
-					a.readLoginItem()
-					if a.view.Snapshot.HotkeyBusy {
-						a.applyHotkey()
-					}
-					micMissing := hotkey.Enabled(a.config.Hotkey) && a.permissions[permission.Microphone] != permission.Granted
-					if len(a.permissions.Missing()) > 0 || a.permissions[permission.Automation] != permission.Granted || micMissing {
-						a.queryPermissions()
-					}
-				})
-			}
+		exe, err := os.Executable()
+		if err != nil {
+			return
 		}
-	}()
-	go func() {
-		ticker := time.NewTicker(20 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-a.ctx.Done():
-				return
-			case now := <-ticker.C:
-				if !a.live.Load() {
-					continue
-				}
-				a.post(func() {
-					if !a.coordinator.Active {
-						a.live.Store(false)
-						return
-					}
-					if e := a.coordinator.Tick(now); len(e) > 0 {
-						a.effects(e)
-					}
-				})
+		paths := firmware.BundlePaths(exe)
+		ver := firmware.ReadVersion(paths.Manifest)
+		a.post(func() {
+			a.installPaths = paths
+			if a.view.Snapshot.BundledFirmware != ver {
+				a.view.Snapshot.BundledFirmware = ver
+				a.mark(paintView)
 			}
-		}
+		})
 	}()
 }
-func (a *application) startInstaller() {
-	exe, err := os.Executable()
-	if err != nil {
+
+func (a *application) startNative() {
+	go a.maintenanceLoop()
+	go a.sessionLoop()
+	go func() {
+		exe, _ := os.Executable()
+		var (
+			mu                   sync.Mutex
+			attached             bool
+			earlySpeech, earlyBT []bridge.Event
+			sp, bt               *bridge.Process
+			spErr, btErr         error
+			wg                   sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			sp, spErr = bridge.Start(a.ctx, nativePath(exe, "SpeechBridge"), func(event bridge.Event) {
+				mu.Lock()
+				if !attached {
+					earlySpeech = append(earlySpeech, event)
+					mu.Unlock()
+					return
+				}
+				mu.Unlock()
+				a.post(func() { a.onSpeech(event) })
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			bt, btErr = bridge.Start(a.ctx, nativePath(exe, "BluetoothHelper"), func(event bridge.Event) {
+				mu.Lock()
+				if !attached {
+					earlyBT = append(earlyBT, event)
+					mu.Unlock()
+					return
+				}
+				mu.Unlock()
+				a.post(func() { a.onBluetooth(event) })
+			})
+		}()
+		wg.Wait()
+		a.post(func() {
+			if a.quitting {
+				if sp != nil {
+					sp.Close()
+				}
+				if bt != nil {
+					bt.Close()
+				}
+				return
+			}
+			mu.Lock()
+			attached = true
+			spBatch, btBatch := earlySpeech, earlyBT
+			earlySpeech, earlyBT = nil, nil
+			mu.Unlock()
+
+			a.speech = sp
+			a.bluetooth = bt
+			if spErr != nil {
+				a.setStatus("语音组件启动失败")
+				a.mark(paintView)
+			}
+			if btErr != nil {
+				a.setStatus("蓝牙组件启动失败")
+				a.mark(paintView)
+			}
+			if bt != nil && a.config.Peripheral != "" {
+				a.sendBluetooth(map[string]any{"type": "set-preferred-device", "deviceId": a.config.Peripheral})
+			}
+			if sp != nil {
+				a.sendSpeech(map[string]any{"type": "warmup"})
+				a.applyHotkey()
+				a.applyEditObservation()
+			}
+			a.queryPermissions()
+			for _, ev := range btBatch {
+				a.onBluetooth(ev)
+			}
+			for _, ev := range spBatch {
+				a.onSpeech(ev)
+			}
+		})
+	}()
+}
+
+func (a *application) maintenanceLoop() {
+	// Grants change in System Settings without telling the app: re-read them
+	// only when required grants are still missing or the user has the relevant
+	// settings/permissions window open, avoiding background IPC/XPC wakeups.
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-ticker.C:
+			a.post(func() {
+				if a.view.Snapshot.HotkeyBusy {
+					a.applyHotkey()
+				}
+				visible := a.window != nil && a.window.IsVisible() && !a.window.IsMinimized()
+				if a.view.Snapshot.LoginApproval || (visible && a.view.PollsLogin()) {
+					a.readLoginItemAsync()
+				}
+				reqMissing := !a.onboarded || len(a.permissions.Missing()) > 0
+				optVisible := visible && a.view.PollsPermissions() &&
+					(a.permissions[permission.Automation] != permission.Granted ||
+						(hotkey.Enabled(a.config.Hotkey) && a.permissions[permission.Microphone] != permission.Granted))
+				if reqMissing || optVisible {
+					a.queryPermissions()
+				}
+			})
+		}
+	}
+}
+
+func (a *application) sessionLoop() {
+	if a.liveWake == nil {
 		return
 	}
-	a.installPaths = firmware.BundlePaths(exe)
-	a.view.Snapshot.BundledFirmware = firmware.ReadVersion(a.installPaths.Manifest)
-	p, err := firmware.Start(a.ctx, a.installPaths.Helper)
-	if err != nil {
+	for {
+		if !a.live.Load() {
+			select {
+			case <-a.ctx.Done():
+				return
+			case <-a.liveWake:
+			}
+		}
+		interval := 100 * time.Millisecond
+		if a.bleStreaming.Load() {
+			interval = 40 * time.Millisecond
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-a.ctx.Done():
+			timer.Stop()
+			return
+		case now := <-timer.C:
+			if !a.live.Load() {
+				continue
+			}
+			a.post(func() {
+				if !a.coordinator.Active {
+					a.setLiveState(false, false)
+					return
+				}
+				if e := a.coordinator.Tick(now); len(e) > 0 {
+					a.effects(e)
+				}
+			})
+		}
+	}
+}
+
+func (a *application) ensureInstaller() {
+	if a.installer != nil || a.installerStarting || a.installerTried || a.quitting {
 		return
 	}
-	a.installer = p
-	go a.watchInstaller(p)
+	a.installerStarting = true
+	a.installerTried = true
+	paths := a.installPaths
+	go func() {
+		if paths.Helper == "" {
+			exe, err := os.Executable()
+			if err != nil {
+				a.post(func() { a.installerStarting = false })
+				return
+			}
+			paths = firmware.BundlePaths(exe)
+		}
+		ver := firmware.ReadVersion(paths.Manifest)
+		p, err := firmware.Start(a.ctx, paths.Helper)
+		a.post(func() {
+			a.installerStarting = false
+			a.installPaths = paths
+			if ver != "" {
+				a.view.Snapshot.BundledFirmware = ver
+			}
+			if err != nil {
+				return
+			}
+			if a.quitting {
+				p.Close()
+				return
+			}
+			a.installer = p
+			go a.watchInstaller(p)
+		})
+	}()
+}
+
+func (a *application) stopIdleInstaller() {
+	if a.installer == nil || a.installState.Busy() || a.installState.Phase == "scanning" {
+		return
+	}
+	p := a.installer
+	a.installer = nil
+	a.installerTried = false
+	a.installState = firmware.Initial()
+	a.view.ResetInstallerCheck()
+	a.mark(paintSession)
+	p.Close()
 }
 
 func (a *application) watchInstaller(p *firmware.Process) {
@@ -1055,7 +1496,7 @@ func (a *application) sendBluetooth(v any) {
 			a.bluetooth.Close()
 			a.bluetooth = nil
 			a.effects(a.coordinator.Disconnect())
-			a.view.Snapshot.Status = "Bluetooth pipe unavailable"
+			a.setStatus("蓝牙服务连接中断")
 			a.mark(paintView)
 			if !a.inPost {
 				a.flush()
@@ -1068,8 +1509,8 @@ func (a *application) sendSpeech(v any) {
 		if e := a.speech.Send(v); e != nil {
 			a.speech.Close()
 			a.speech = nil
-			a.effects(a.coordinator.Cancel("Speech pipe unavailable"))
-			a.view.Snapshot.Status = "Speech pipe unavailable"
+			a.effects(a.coordinator.Cancel("语音服务连接中断"))
+			a.setStatus("语音服务连接中断")
 			a.mark(paintView)
 			if !a.inPost {
 				a.flush()
@@ -1100,8 +1541,11 @@ func (a *application) onPermission(e bridge.Event) {
 	if !ok {
 		return
 	}
+	prev, had := a.permissions[n]
 	a.permissions[n] = st
-	a.mark(paintCatalog)
+	if !had || prev != st {
+		a.mark(paintCatalog)
+	}
 	// Online recognition does not need the Speech grant.
 	if n == permission.Speech && st != permission.Granted && a.coordinator.Active && a.online == nil {
 		a.effects(a.coordinator.Cancel("语音识别未授权：请到“权限”页授权后重试"))
@@ -1194,6 +1638,28 @@ func (a *application) onSpeech(e bridge.Event) {
 		return
 	}
 	switch e.Type {
+	case "target":
+		if e.AppID != "" {
+			changed := a.currentAppID != e.AppID || a.currentAppName != e.AppName
+			a.currentAppID, a.currentAppName = e.AppID, e.AppName
+			a.view.Snapshot.CurrentAppID, a.view.Snapshot.CurrentAppName = e.AppID, e.AppName
+			if e.SessionID != 0 && a.coordinator.Active && a.coordinator.Generation == e.SessionID {
+				a.sessionAppID, a.sessionAppName = e.AppID, e.AppName
+			}
+			if changed {
+				a.mark(paintView)
+			}
+		}
+		return
+	case "user-edit":
+		a.onUserEdit(e)
+		return
+	case "style-summary":
+		if !a.config.EditLearnOff && a.learning.ApplyConsolidatedStyle(e.AppID, "", e.Text, time.Now()) {
+			a.saveLearning()
+			a.mark(paintCatalog)
+		}
+		return
 	case "hotkey":
 		a.onHotkey(e.Text)
 		return
@@ -1228,8 +1694,93 @@ func (a *application) onSpeech(e bridge.Event) {
 	}
 	a.effects(a.coordinator.Speech(e.Type, e.SessionID, e.Text, time.Now()))
 	if inserted != "" && !a.coordinator.Active {
+		if a.store.RecordUsage(inserted, a.sessionAppID, time.Now()) {
+			a.saveVocabulary()
+			a.mark(paintCatalog)
+		}
 		a.learn(inserted, refined)
 	}
+}
+
+func (a *application) applyEditObservation() {
+	mode := "on"
+	if a.config.EditLearnOff {
+		mode = "off"
+	}
+	if mode != a.observeEditsSent {
+		a.observeEditsSent = mode
+		a.sendSpeech(map[string]any{"type": "observe-edits", "text": mode})
+	}
+}
+
+func (a *application) onUserEdit(e bridge.Event) {
+	if a.config.EditLearnOff || e.Original == "" || e.Text == "" {
+		return
+	}
+	appID := e.AppID
+	if appID == "" {
+		appID = a.currentAppID
+	}
+	appName := e.AppName
+	if appName == "" {
+		appName = a.currentAppName
+	}
+	apply := func() {
+		var vocabTarget *vocabulary.Store
+		if !a.config.LearnOff {
+			vocabTarget = &a.store
+		}
+		out := a.learning.ObserveEdit(e.Original, e.Text, appID, appName, vocabTarget, refinement.IsCommonBaseWord, time.Now())
+		if len(out.LearnedTerms) > 0 || len(out.PromotedRules) > 0 {
+			a.saveVocabulary()
+			a.mark(paintCatalog)
+		}
+		if out.RecordedExemplar || len(out.LearnedTerms) > 0 || len(out.PromotedRules) > 0 {
+			a.saveLearning()
+			a.mark(paintCatalog)
+		}
+		if len(out.LearnedTerms) > 0 && !a.coordinator.Active {
+			a.view.Snapshot.Learned = out.LearnedTerms
+			a.showHUD()
+			a.lingerHUD(learnLinger)
+			a.mark(paintView)
+		}
+		if out.ConsolidationPrompt != "" {
+			a.consolidateAppStyleAsync(out.ConsolidateAppID, out.ConsolidateAppName, out.ConsolidationPrompt)
+		}
+	}
+	if a.window == nil {
+		apply()
+		return
+	}
+	packs := a.config.Packs
+	go func() {
+		refinement.WarmupLocal(packs)
+		a.post(apply)
+	}()
+}
+
+func (a *application) consolidateAppStyleAsync(appID, appName, prompt string) {
+	if appID == "" || prompt == "" {
+		return
+	}
+	cfg := a.config.Refinement
+	if cfg.Engine == "remote" && refinement.CheckRemote(cfg) == nil {
+		go func() {
+			summary, err := refinement.SummarizeStyle(ctxOrBackground(a.ctx), cfg, prompt, keychain.Store{})
+			if err != nil || summary == "" {
+				return
+			}
+			a.post(func() {
+				if !a.config.EditLearnOff && a.learning.ApplyConsolidatedStyle(appID, appName, summary, time.Now()) {
+					a.saveLearning()
+					a.mark(paintCatalog)
+				}
+			})
+		}()
+		return
+	}
+	a.sendSpeech(map[string]any{"type": "style-summary", "text": prompt, "terms": []string{appID}})
 }
 
 // jsonFiles is the filter of the vocabulary file dialogs.
@@ -1335,15 +1886,26 @@ func (a *application) effects(effects []device.Effect) {
 		case "host_state":
 			a.sendBluetooth(map[string]any{"type": "host_state", "state": e.State})
 		case "start":
+			a.clearStatus()
 			a.beginHistory(e.ID)
 			a.aiTerms, a.aiTermsID, a.aiTermsOK = nil, 0, false
-			a.terms = a.store.Contextual(100)
-			a.correctionTerms = a.store.CorrectionTerms()
+			a.sessionAppID, a.sessionAppName = a.currentAppID, a.currentAppName
+			a.terms = a.store.ContextualForApp(100, a.sessionAppID)
+			a.correctionTerms = a.store.CorrectionTermsForApp(a.sessionAppID)
 			a.sessionPacks = a.config.Packs
+			a.warmupOnline()
+			prewarmFlag := ""
+			if a.config.Refinement.Mode != "off" && a.config.Refinement.Engine != "remote" {
+				prewarmFlag = "prewarm"
+			}
 			if a.config.ASR.Online() {
-				a.startOnline(e.ID)
+				a.startOnline(e.ID, prewarmFlag)
 			} else {
-				a.sendSpeech(map[string]any{"type": "start", "sessionId": e.ID, "terms": a.terms})
+				cmd := map[string]any{"type": "start", "sessionId": e.ID, "terms": a.terms}
+				if prewarmFlag != "" {
+					cmd["text"] = prewarmFlag
+				}
+				a.sendSpeech(cmd)
 			}
 		case "pcm":
 			if a.online != nil && a.onlineID == e.ID {
@@ -1381,7 +1943,7 @@ func (a *application) effects(effects []device.Effect) {
 		}
 	}
 	a.trackHistory()
-	a.live.Store(a.coordinator.Active)
+	a.setLiveState(a.coordinator.Active, a.coordinator.Stream != nil)
 	a.mark(paintSession)
 	if !a.inPost {
 		a.flush()
@@ -1406,22 +1968,21 @@ func (a *application) sendLocalPCM(id, seq uint32, pcm []byte) {
 	if e := a.speech.SendLine(encodePCM(id, seq, pcm)); e != nil {
 		a.speech.Close()
 		a.speech = nil
-		a.effects(a.coordinator.Cancel("Speech pipe unavailable"))
-		a.view.Snapshot.Status = "Speech pipe unavailable"
+		a.effects(a.coordinator.Cancel("语音服务连接中断"))
+		a.setStatus("语音服务连接中断")
 	}
 }
 func (a *application) refine(e device.Effect) {
 	if utf8.RuneCountInString(e.Text) > refinement.MaxRunes && (a.config.Refinement.Mode != "off" || a.config.Jev.Enabled) {
 		// A long recording: the model steps would only time out or decline
 		// it, so insert the recognized text, with the replacements, now.
-		a.view.Snapshot.Status = longTextStatus
+		a.setStatus(longTextStatus)
 		a.effects(a.coordinator.Speech("refinement_done", e.ID, a.store.Correct(e.Text), time.Now()))
 		return
 	}
 	if a.config.Refinement.Mode == "off" && !a.config.Jev.Enabled && !a.store.NeedsSegmentation(e.Text) {
 		// No refinement: insert the recognized text, with the vocabulary's
 		// replacements, at once.
-		a.view.Snapshot.Status = "disabled"
 		a.effects(a.coordinator.Speech("refinement_done", e.ID, a.store.Correct(e.Text), time.Now()))
 		return
 	}
@@ -1437,6 +1998,8 @@ func (a *application) refine(e device.Effect) {
 	judge := a.config.Jev
 	learn := !a.config.LearnOff
 	corrections := a.store.Snapshot()
+	learningSnap := a.learning.Snapshot()
+	targetAppID := a.sessionAppID
 	go func() {
 		prepared := e.Text
 		if corrections.NeedsSegmentation(prepared) {
@@ -1455,13 +2018,22 @@ func (a *application) refine(e device.Effect) {
 					if ctx.Err() != nil {
 						return
 					}
-					a.view.Snapshot.Status = "词库候选过多或文字过长，已保留本地纠正结果。"
+					a.setStatus("词库候选过多或文字过长，已保留本地纠正结果。")
 					a.effects(a.coordinator.Speech("refinement_done", e.ID, prepared, time.Now()))
 				})
 				return
 			}
 			if err != nil {
 				publicNote = "公共词库暂不可用，已继续使用个人词库。 "
+			}
+			if cfg.Mode != "off" && cfg.Mode != "names" {
+				evidence.AppStyle = learningSnap.ActiveStyleForApp(targetAppID)
+				for _, ex := range learningSnap.RetrieveExemplars(prepared, targetAppID, 3) {
+					evidence.Examples = append(evidence.Examples, refinement.EditExample{
+						Before: ex.Original,
+						After:  ex.Edited,
+					})
+				}
 			}
 		}
 		if ctx.Err() != nil {
@@ -1479,7 +2051,9 @@ func (a *application) refine(e device.Effect) {
 				if ctx.Err() != nil {
 					return
 				}
-				a.view.Snapshot.Status = note + "disabled"
+				if msg := strings.TrimSpace(note); msg != "" {
+					a.setStatus(msg)
+				}
 				a.effects(a.coordinator.Speech("refinement_done", e.ID, text, time.Now()))
 			})
 			return
@@ -1508,7 +2082,9 @@ func (a *application) refine(e device.Effect) {
 			if learn && res.Refined && a.coordinator.Phase == "refining" && a.coordinator.Generation == e.ID {
 				a.aiTerms, a.aiTermsID, a.aiTermsOK = res.NewTerms, e.ID, true
 			}
-			a.view.Snapshot.Status = note + res.Status
+			if msg := joinStatus(note, res.Status); msg != "" {
+				a.setStatus(msg)
+			}
 			a.effects(a.coordinator.Speech("refinement_done", e.ID, out, time.Now()))
 		})
 	}()
@@ -1621,15 +2197,44 @@ func (a *application) applyASR() {
 	}
 }
 
+// warmupOnline pre-warms TLS/HTTP2 connections and local dictionary indexes
+// while the user is speaking so post-speech processing starts immediately.
+func (a *application) warmupOnline() {
+	ctx := ctxOrBackground(a.ctx)
+	if a.config.Refinement.Mode != "off" || a.config.Jev.Enabled {
+		packs := a.sessionPacks
+		go refinement.WarmupLocal(packs)
+	}
+	if a.config.ASR.Online() && !a.config.ASR.Streaming() && a.config.ASR.Validate() == nil {
+		c := a.config.ASR
+		go asr.Warmup(ctx, c)
+	}
+	if c := a.config.Refinement; c.Mode != "off" && c.Engine == "remote" && refinement.CheckRemote(c) == nil {
+		go refinement.Warmup(ctx, c)
+	}
+	if c := a.config.Jev; c.Enabled {
+		go jev.Warmup(ctx, c)
+	}
+}
+
 // startOnline recognizes session id online. SpeechBridge only claims the
 // session and the target app, so refinement and insertion work as before.
-func (a *application) startOnline(id uint32) {
+func (a *application) startOnline(id uint32, prewarmFlag string) {
 	a.closeOnline()
-	a.sendSpeech(map[string]any{"type": "begin", "sessionId": id})
+	beginCmd := map[string]any{"type": "begin", "sessionId": id}
+	if prewarmFlag != "" {
+		beginCmd["text"] = prewarmFlag
+	}
+	a.sendSpeech(beginCmd)
 	a.onlineID = id
 	c := a.config.ASR
+	var hotwords []string
+	if a.config.OnlineHotwords && c.SupportsHotwords() && len(a.terms) > 0 {
+		hotwords = append([]string(nil), a.terms[:min(len(a.terms), asr.MaxHotwords)]...)
+	}
 	a.online = asr.Start(ctxOrBackground(a.ctx), asr.Options{
-		Config: c,
+		Config:   c,
+		Hotwords: hotwords,
 		Key: func(ctx context.Context) (string, error) {
 			return (keychain.Store{}).Get(ctx, asr.KeyAccount(c))
 		},

@@ -21,6 +21,9 @@ type Event struct {
 // Options start a session.
 type Options struct {
 	Config Config
+	// Hotwords are optional Frecency-ranked personal vocabulary terms sent only
+	// when the user explicitly opted into online contextual biasing.
+	Hotwords []string
 	// Key returns the API key; it runs in the session's goroutine, so it may
 	// read the Keychain.
 	Key func(context.Context) (string, error)

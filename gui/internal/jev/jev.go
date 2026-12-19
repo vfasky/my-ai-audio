@@ -5,18 +5,20 @@ package jev
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/vfasky/my-ai-audio/gui/internal/refinement"
-	"github.com/vfasky/my-ai-audio/gui/internal/segmentation"
 )
 
 // Config is the setting of the vocabulary check; the zero value is off.
@@ -88,8 +90,76 @@ const (
 	Timeout = 4 * time.Second
 )
 
+var defaultHTTPTransport = &http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          16,
+	MaxIdleConnsPerHost:   4,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ExpectContinueTimeout: 1 * time.Second,
+	TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+}
+
 // transport carries the requests; tests replace it.
-var transport http.RoundTripper = http.DefaultTransport
+var transport http.RoundTripper = defaultHTTPTransport
+
+var warmJevOrigins struct {
+	mu   sync.Mutex
+	last map[string]time.Time
+}
+
+// Warmup pre-warms the TCP+TLS(+HTTP/2) connection to the Jev endpoint while
+// the user is speaking so post-ASR homophone judgment avoids cold handshakes.
+func Warmup(ctx context.Context, c Config) {
+	if !c.Enabled {
+		return
+	}
+	endpoint, err := c.URL()
+	if err != nil {
+		return
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return
+	}
+	origin := u.Scheme + "://" + u.Host
+	now := time.Now()
+	warmJevOrigins.mu.Lock()
+	if warmJevOrigins.last == nil {
+		warmJevOrigins.last = map[string]time.Time{}
+	}
+	if t, ok := warmJevOrigins.last[origin]; ok && now.Sub(t) < 30*time.Second {
+		warmJevOrigins.mu.Unlock()
+		return
+	}
+	warmJevOrigins.last[origin] = now
+	warmJevOrigins.mu.Unlock()
+
+	warmCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(warmCtx, http.MethodHead, origin+"/", nil)
+	if err != nil {
+		return
+	}
+	client := &http.Client{
+		Transport:     transport,
+		Timeout:       3 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") },
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		warmJevOrigins.mu.Lock()
+		if warmJevOrigins.last[origin].Equal(now) {
+			delete(warmJevOrigins.last, origin)
+		}
+		warmJevOrigins.mu.Unlock()
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+}
 
 // Why a check failed.
 var (
@@ -148,7 +218,7 @@ func CheckEvidence(ctx context.Context, c Config, text string, evidence refineme
 	if key == "" {
 		return Result{Text: text}, ErrKey
 	}
-	tokens, err := segmentation.Cut(text, evidence.Personal...)
+	tokens, err := evidence.Tokens(text)
 	if err != nil {
 		return Result{Text: text}, ErrSegmentation
 	}

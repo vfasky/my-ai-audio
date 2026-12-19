@@ -8,11 +8,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/vfasky/my-ai-audio/gui/internal/asr"
 	"github.com/vfasky/my-ai-audio/gui/internal/firmware"
+	"github.com/vfasky/my-ai-audio/gui/internal/history"
 	"github.com/vfasky/my-ai-audio/gui/internal/jev"
+	"github.com/vfasky/my-ai-audio/gui/internal/learning"
 	"github.com/vfasky/my-ai-audio/gui/internal/permission"
 	"github.com/vfasky/my-ai-audio/gui/internal/refinement"
 	"github.com/vfasky/my-ai-audio/gui/internal/vocabulary"
@@ -39,6 +42,8 @@ type intents struct {
 	jevDeleted                               int
 	keyChecks                                []string
 	hotkeys                                  []string
+	appearances                              []string
+	corrections                              []HistoryCorrection
 }
 
 func testView(rec *intents) *View {
@@ -82,60 +87,72 @@ func testView(rec *intents) *View {
 				rec.jevSaved = append(rec.jevSaved, c)
 				rec.jevKeys = append(rec.jevKeys, key)
 			},
-			TestJev:      func(c jev.Config, _ string) { rec.jevTested = append(rec.jevTested, c) },
-			DeleteJevKey: func() { rec.jevDeleted++ },
-			CheckKey:     func(account string) { rec.keyChecks = append(rec.keyChecks, account) },
-			SetHotkey:    func(id string) { rec.hotkeys = append(rec.hotkeys, id) },
+			TestJev:       func(c jev.Config, _ string) { rec.jevTested = append(rec.jevTested, c) },
+			DeleteJevKey:  func() { rec.jevDeleted++ },
+			CheckKey:      func(account string) { rec.keyChecks = append(rec.keyChecks, account) },
+			SetHotkey:     func(id string) { rec.hotkeys = append(rec.hotkeys, id) },
+			SetAppearance: func(mode string) { rec.appearances = append(rec.appearances, mode) },
+			CorrectHistory: func(c HistoryCorrection) {
+				rec.corrections = append(rec.corrections, c)
+			},
 		},
 	}
 }
 
 func newTester(v *View) *ui.Tester {
-	tt := ui.NewTester(v.Draw, 1120, 1100)
+	tt := ui.NewTester(v.Draw, 1120, 1280)
 	tt.SetDark(true)
 	tt.SetTitleBar(ui.TitleBar{Height: TitleBarHeight, Left: 78})
 	return tt
 }
 
+func allGranted() permission.Set {
+	return permission.Set{
+		permission.Bluetooth:     permission.Granted,
+		permission.Speech:        permission.Granted,
+		permission.Accessibility: permission.Granted,
+		permission.Automation:    permission.Granted,
+		permission.Microphone:    permission.Granted,
+	}
+}
+
 func TestDeviceActionsFollowState(t *testing.T) {
 	var rec intents
 	v := testView(&rec)
+	v.Snapshot.Permissions = allGranted()
 	tt := newTester(v)
-	// No device: the card offers a scan, and neither cancel nor the model.
+	// No device & no history: quick-start card offers scan; BLE diagnostics stay hidden.
 	if err := tt.Click("扫描附近设备"); err != nil || rec.scan != 1 {
 		t.Fatalf("scan: %v %d", err, rec.scan)
 	}
 	if tt.HasText("取消本次语音") || tt.HasText("重新准备语音模型") || !tt.HasText("正在准备中文语音模型") {
 		t.Fatalf("idle texts %q", tt.Texts())
 	}
-	// A failed model offers a retry.
+	// A failed local model offers a 1-click retry banner right on Overview.
 	v.Snapshot.Model = "zh-CN model unavailable; retry preparation"
 	tt.Frame()
 	if err := tt.Click("重新准备语音模型"); err != nil || rec.warmup != 1 || !tt.HasText("中文语音模型不可用") {
 		t.Fatalf("retry: %v %d", err, rec.warmup)
 	}
-	// A session offers only cancel.
+	// A live recording takes over the left card and offers cancel.
 	v.Snapshot.Selected, v.Snapshot.Phase, v.Snapshot.SpeechActive = "6F1C-22A0", "recording", true
 	tt.Frame()
-	if tt.HasText("重新准备语音模型") || tt.HasText("扫描附近设备") || tt.HasText("重新扫描") {
+	if tt.HasText("重新准备语音模型") {
 		t.Fatalf("session texts %q", tt.Texts())
 	}
 	if err := tt.Click("取消本次语音"); err != nil || rec.cancel != 1 {
 		t.Fatalf("cancel: %v %d", err, rec.cancel)
 	}
-	// Connected and idle: scanning moves to the device list.
+	// Connected and idle: ready status shows in header.
 	v.Snapshot.Phase, v.Snapshot.SpeechActive, v.Snapshot.Model = "ready", false, "zh-CN model warmed"
 	tt.Frame()
-	if tt.HasText("取消本次语音") || tt.HasText("重新扫描") || !tt.HasText("中文语音模型已就绪") {
+	if tt.HasText("取消本次语音") || !tt.HasText("中文语音模型已就绪") {
 		t.Fatalf("connected texts %q", tt.Texts())
 	}
-	if err := tt.Click("扫描"); err != nil || rec.scan != 2 {
-		t.Fatalf("list scan: %v %d", err, rec.scan)
-	}
-	// Disconnected with a remembered device: the card rescans.
+	// Disconnected with remembered device: offers rescan.
 	v.Snapshot.Phase = "disconnected"
 	tt.Frame()
-	if err := tt.Click("重新扫描"); err != nil || rec.scan != 3 {
+	if err := tt.Click("重新扫描"); err != nil || rec.scan != 2 {
 		t.Fatalf("rescan: %v %d", err, rec.scan)
 	}
 }
@@ -152,59 +169,74 @@ func TestModelStatus(t *testing.T) {
 	}
 }
 
-func TestSidebarNavigatesAndInstallIsGated(t *testing.T) {
+func TestDockNavigatesAndFirmwareInstallIsGated(t *testing.T) {
 	var rec intents
 	v := testView(&rec)
 	tt := newTester(v)
-	if err := tt.Click("固件安装"); err != nil || v.Page != FirmwarePage {
-		t.Fatalf("navigate: %v page %d", err, v.Page)
+	if err := tt.Click("配置"); err != nil || v.Page != SettingsPage {
+		t.Fatalf("navigate settings: %v page %d", err, v.Page)
+	}
+	if err := tt.Click("设备与固件"); err != nil || v.settingsTab != settingsDeviceTab {
+		t.Fatalf("navigate device tab: %v tab %d", err, v.settingsTab)
 	}
 	_ = tt.Click("确认安装随附固件")
 	if rec.install != 0 {
 		t.Fatal("install fired before a device was selected")
 	}
 	if !tt.HasText("USB 设备") {
-		t.Fatalf("firmware page texts %q", tt.Texts())
+		t.Fatalf("firmware section texts %q", tt.Texts())
+	}
+	// Diagnostics stay folded until explicitly expanded.
+	if tt.HasText("收帧") {
+		t.Fatal("diagnostics expanded by default")
+	}
+	if err := tt.Click("连接诊断"); err != nil || !v.diagOpen {
+		t.Fatalf("open diag: %v", err)
+	}
+	if !tt.HasText("收帧") || !tt.HasText("缺帧") {
+		t.Fatalf("diagnostics missing after expand: %q", tt.Texts())
 	}
 }
 
-func TestRefinementSegmentsUpdateDraft(t *testing.T) {
+func TestRefinementInstantLocalAndRemoteSave(t *testing.T) {
 	var rec intents
 	v := testView(&rec)
-	v.Page = RefinementPage
+	v.openSettings(settingsAITab)
 	tt := newTester(v)
+	// Local edits save immediately with zero Save button clutter.
+	if tt.HasText("保存润色设置") || tt.HasText("保存到钥匙串") {
+		t.Fatalf("local mode shows manual save buttons: %q", tt.Texts())
+	}
+	if err := tt.Click("结构化"); err != nil || v.Config.Mode != "structured" || rec.configure != 1 {
+		t.Fatalf("instant local mode: %v %q count=%d", err, v.Config.Mode, rec.configure)
+	}
+	if err := tt.Click("开启长文本自动排版"); err != nil || !v.Config.Layout || rec.configure != 2 {
+		t.Fatalf("instant local layout: %v %v count=%d", err, v.Config.Layout, rec.configure)
+	}
+	// Switching to remote shows essential fields only; advanced wire options stay folded.
 	if err := tt.Click("OpenAI 兼容接口"); err != nil || v.Config.Engine != "remote" {
 		t.Fatalf("engine: %v %q", err, v.Config.Engine)
-	}
-	if err := tt.Click("Responses"); err != nil || v.Config.API != refinement.APIResponses {
-		t.Fatalf("api: %v %q", err, v.Config.API)
-	}
-	if err := tt.Click("开启长文本自动排版"); err != nil || !v.Config.Layout {
-		t.Fatalf("layout: %v %v", err, v.Config.Layout)
-	}
-	if err := tt.Click("结构化"); err != nil || v.Config.Mode != "structured" {
-		t.Fatalf("mode: %v %q", err, v.Config.Mode)
-	}
-	if !tt.HasText("长文本自动排版") || !v.Config.Layout {
-		t.Fatalf("structured layout switch %q", tt.Texts())
 	}
 	if !tt.HasText("最终转写和词库将发送到所填端点，不含音频。") {
 		t.Fatal("remote disclosure missing")
 	}
-	if err := tt.Click("保存设置"); err != nil || rec.configure != 1 {
-		t.Fatalf("save: %v", err)
+	if tt.HasText("Responses") || tt.HasText("流式输出") || tt.HasText("保存到钥匙串") {
+		t.Fatalf("advanced or redundant buttons exposed before expand: %q", tt.Texts())
+	}
+	if err := tt.Click("保存润色设置"); err != nil || rec.configure != 3 {
+		t.Fatalf("save: %v count=%d", err, rec.configure)
 	}
 }
 
 func TestRemoteConnectionTest(t *testing.T) {
 	var rec intents
 	v := testView(&rec)
-	v.Page, v.Snapshot.Config.Engine = RefinementPage, "remote"
+	v.openSettings(settingsAITab)
+	v.Snapshot.Config.Engine = "remote"
 	tt := newTester(v)
 	// Typed on the page, not saved yet.
 	v.Config.Endpoint, v.Config.Model, v.secret = "https://provider.example/v1", "m", "typed"
 	tt.Frame()
-	// The draft on the page is tested, with the typed key, before saving.
 	if err := tt.Click("测试连接"); err != nil || len(rec.tested) != 1 || rec.tested[0].Model != "m" || rec.testKeys[0] != "typed" || rec.configure != 0 {
 		t.Fatalf("test: %v %+v", err, rec)
 	}
@@ -219,7 +251,7 @@ func TestRemoteConnectionTest(t *testing.T) {
 	if !tt.HasText("API key 无效或没有权限（HTTP 401）。") {
 		t.Fatalf("result missing: %q", tt.Texts())
 	}
-	// Editing the draft hides a result that no longer describes it.
+	// Editing the draft hides stale feedback.
 	v.Config.Model = "other"
 	tt.Frame()
 	if tt.HasText("API key 无效或没有权限（HTTP 401）。") {
@@ -230,11 +262,12 @@ func TestRemoteConnectionTest(t *testing.T) {
 func TestSaveSettingsHandsOverTypedKey(t *testing.T) {
 	var rec intents
 	v := testView(&rec)
-	v.Page, v.Snapshot.Config.Engine = RefinementPage, "remote"
+	v.openSettings(settingsAITab)
+	v.Snapshot.Config.Engine = "remote"
 	tt := newTester(v)
 	v.Config.Endpoint, v.secret = "https://provider.example/v1", "typed"
 	tt.Frame()
-	if err := tt.Click("保存设置"); err != nil || rec.configure != 1 || rec.configureKeys[0] != "typed" || v.secret != "" {
+	if err := tt.Click("保存润色设置"); err != nil || rec.configure != 1 || rec.configureKeys[0] != "typed" || v.secret != "" {
 		t.Fatalf("save: %v %+v %q", err, rec, v.secret)
 	}
 	v.Snapshot.Feedback, v.Snapshot.FeedbackOK, v.Snapshot.FeedbackFor = "设置已保存，API key 已存入钥匙串。", true, v.Config
@@ -242,11 +275,29 @@ func TestSaveSettingsHandsOverTypedKey(t *testing.T) {
 	if !tt.HasText("设置已保存，API key 已存入钥匙串。") {
 		t.Fatalf("feedback missing: %q", tt.Texts())
 	}
-	// Without an endpoint the typed key stays in the field.
+	// Without an endpoint the typed key stays in the field for another try.
 	v.Config.Endpoint, v.secret = "", "typed"
 	tt.Frame()
-	if err := tt.Click("保存到钥匙串"); err != nil || v.secret != "typed" {
+	if err := tt.Click("保存润色设置"); err != nil || v.secret != "typed" {
 		t.Fatalf("key without endpoint: %v %q", err, v.secret)
+	}
+}
+
+func TestOneClickLocalPresetResetsBothEngines(t *testing.T) {
+	var rec intents
+	v := testView(&rec)
+	v.openSettings(settingsAITab)
+	v.Snapshot.ASR = asr.Choices[1].Config
+	v.Snapshot.Config = refinement.Config{Engine: "remote", Mode: "off"}
+	tt := newTester(v)
+	if err := tt.Click("本机免费 · 开箱即用"); err != nil {
+		t.Fatalf("preset: %v", err)
+	}
+	if v.ASR.Online() || v.Config.Engine != "local" || v.Config.Mode != "light" {
+		t.Fatalf("preset state: asr=%+v cfg=%+v", v.ASR, v.Config)
+	}
+	if len(rec.asrSaved) != 1 || rec.configure != 1 {
+		t.Fatalf("preset did not immediately apply: asr=%d ref=%d", len(rec.asrSaved), rec.configure)
 	}
 }
 
@@ -256,10 +307,14 @@ func TestVocabularyTabsAndReplacements(t *testing.T) {
 	v.Page = VocabularyPage
 	v.Snapshot.Terms = []vocabulary.Term{{Term: "私域宝", NormalizedTerm: "私域宝", Source: "manual", Weight: 50}}
 	tt := newTester(v)
-	if !tt.HasText("词条 · 1") || !tt.HasText("替换词 · 0") || !tt.HasText("私域宝") {
+	// Jev is no longer exposed as a top-level Vocabulary tab.
+	if tt.HasText("Jev 判断") {
+		t.Fatalf("jargon Jev tab still exposed on Vocabulary: %q", tt.Texts())
+	}
+	if !tt.HasText("专属词条 · 1") || !tt.HasText("固定纠错 · 0") || !tt.HasText("私域宝") {
 		t.Fatalf("terms tab %q", tt.Texts())
 	}
-	if err := tt.Click("替换词 · 0"); err != nil || v.vocabTab != 1 {
+	if err := tt.Click("固定纠错 · 0"); err != nil || v.vocabTab != 1 {
 		t.Fatalf("tab: %v %d", err, v.vocabTab)
 	}
 	// Both fields are needed.
@@ -276,14 +331,14 @@ func TestVocabularyTabsAndReplacements(t *testing.T) {
 	}
 	v.Snapshot.Replacements = []vocabulary.Replacement{{From: "施玉宝", To: "私域宝"}}
 	tt.Frame()
-	if !tt.HasText("施玉宝") || !tt.HasText("替换词 · 1") {
+	if !tt.HasText("施玉宝") || !tt.HasText("固定纠错 · 1") {
 		t.Fatalf("list %q", tt.Texts())
 	}
-	// Editing loads both fields and replaces the one it edits.
-	if err := tt.Click("编辑"); err != nil || v.from != "施玉宝" || v.to != "私域宝" {
-		t.Fatalf("edit: %v %q %q", err, v.from, v.to)
+	// Editing opens an inline row editor and replaces the one it edits without touching the add form.
+	if err := tt.Click("编辑"); err != nil || v.editFrom != "施玉宝" || v.editTo != "私域宝" || v.from != "" || v.to != "" {
+		t.Fatalf("edit: %v edit=(%q,%q) add=(%q,%q)", err, v.editFrom, v.editTo, v.from, v.to)
 	}
-	v.from = "施域宝"
+	v.editFrom = "施域宝"
 	tt.Frame()
 	if err := tt.Click("更新"); err != nil || len(rec.replaced) != 2 || rec.replacedPrevious[1] != "施玉宝" || rec.replaced[1].From != "施域宝" {
 		t.Fatalf("update: %v %+v", err, rec)
@@ -292,8 +347,83 @@ func TestVocabularyTabsAndReplacements(t *testing.T) {
 		t.Fatalf("delete: %v %+v", err, rec.deletedReplacements)
 	}
 	// Back to the terms.
-	if err := tt.Click("词条 · 1"); err != nil || v.vocabTab != 0 || !tt.HasText("添加词条") {
+	if err := tt.Click("专属词条 · 1"); err != nil || v.vocabTab != 0 || !tt.HasText("添加专属词条") {
 		t.Fatalf("terms: %v", err)
+	}
+}
+
+func TestVocabularyInlineTermEditWhenScrolled(t *testing.T) {
+	var rec intents
+	v := testView(&rec)
+	v.Page = VocabularyPage
+	names := []string{
+		"伊智科技", "私域宝", "伊的家", "国哥", "泽泽", "流式", "伊道云", "review",
+		"子agnet", "词库", "WorkTony", "骨架屏", "美业", "公域客服", "语音输入", "润色",
+	}
+	for i, name := range names {
+		v.Snapshot.Terms = append(v.Snapshot.Terms, vocabulary.Term{
+			Term:           name,
+			NormalizedTerm: vocabulary.Normalize(name),
+			Source:         "manual",
+			Weight:         50,
+			Locked:         i == 1,
+		})
+	}
+	tt := ui.NewTester(v.Draw, 1000, 720)
+	tt.SetTitleBar(ui.TitleBar{Height: TitleBarHeight, Left: 78})
+
+	// Scroll down so the top "添加专属词条" editor is above the viewport and "子agnet" is in view.
+	tt.Scroll(500, 360, 0, 450)
+	rowRect, ok := tt.Find("子agnet")
+	if !ok || rowRect.Y < TitleBarHeight || rowRect.Y > 620 {
+		t.Fatalf("target term not visible after scroll: ok=%v rect=%+v", ok, rowRect)
+	}
+	if editBtn, ok := tt.Find("编辑"); !ok {
+		t.Fatalf("edit button missing")
+	} else {
+		// Click the "编辑" button on the "子agnet" row specifically.
+		tt.ClickAt(editBtn.X+editBtn.W/2, rowRect.Y+rowRect.H/2)
+	}
+	if v.editing != "子agnet" || v.editTerm != "子agnet" || v.term != "" {
+		t.Fatalf("inline edit state: editing=%q editTerm=%q addTerm=%q", v.editing, v.editTerm, v.term)
+	}
+	// The inline editor must appear right at the row's visible position and take focus.
+	updRect, ok := tt.Find("更新")
+	if !ok || updRect.Y < rowRect.Y-20 || updRect.Y > rowRect.Y+40 {
+		t.Fatalf("inline update button not at row: ok=%v upd=%+v row=%+v", ok, updRect, rowRect)
+	}
+	if !tt.Focused("编辑术语") {
+		t.Fatalf("inline term input was not focused")
+	}
+	// Escape cancels inline editing.
+	tt.Key(0, ui.KeyEscape)
+	if v.editing != "" || tt.HasText("更新") {
+		t.Fatalf("escape did not cancel edit: editing=%q", v.editing)
+	}
+	// Re-open inline edit, toggle lock, update text, and click "更新".
+	rowRect, _ = tt.Find("子agnet")
+	editBtn, _ := tt.Find("编辑")
+	tt.ClickAt(editBtn.X+editBtn.W/2, rowRect.Y+rowRect.H/2)
+	if err := tt.Click("锁定编辑词条"); err != nil || !v.editLocked {
+		t.Fatalf("toggle inline lock: %v locked=%v", err, v.editLocked)
+	}
+	v.editTerm = "子agent"
+	tt.Frame()
+	if err := tt.Click("更新"); err != nil {
+		t.Fatalf("click inline update: %v", err)
+	}
+	if len(rec.put) != 1 || rec.previous[0] != "子agnet" || rec.put[0].Term != "子agent" || !rec.put[0].Locked || v.editing != "" {
+		t.Fatalf("put result: prev=%v put=%+v editing=%q", rec.previous, rec.put, v.editing)
+	}
+	// Pressing Enter while the inline editor is focused also submits.
+	rowRect, _ = tt.Find("子agnet")
+	editBtn, _ = tt.Find("编辑")
+	tt.ClickAt(editBtn.X+editBtn.W/2, rowRect.Y+rowRect.H/2)
+	v.editTerm = "子Agent"
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	if len(rec.put) != 2 || rec.previous[1] != "子agnet" || rec.put[1].Term != "子Agent" || v.editing != "" {
+		t.Fatalf("enter submit result: prev=%v put=%+v editing=%q", rec.previous, rec.put, v.editing)
 	}
 }
 
@@ -319,9 +449,9 @@ func TestVocabularyImportExport(t *testing.T) {
 func TestRecognitionDropdownChoosesOnlineModel(t *testing.T) {
 	var rec intents
 	v := testView(&rec)
-	v.Page = RecognitionPage
+	v.openSettings(settingsAITab)
 	tt := newTester(v)
-	// Local by default: no key, no test, no disclosure.
+	// Local by default: no key, no test, no disclosure, no save button.
 	if !tt.HasText("Apple 本地（SpeechAnalyzer）") || tt.HasText("测试连接") || tt.HasText("删除凭据") {
 		t.Fatalf("local texts %q", tt.Texts())
 	}
@@ -339,13 +469,12 @@ func TestRecognitionDropdownChoosesOnlineModel(t *testing.T) {
 	if err := tt.Click("测试连接"); err != nil || len(rec.asrTested) != 1 || rec.asrTested[0].Model != "fun-asr-realtime" {
 		t.Fatalf("test: %v %+v", err, rec.asrTested)
 	}
-	if err := tt.Click("保存设置"); err != nil || len(rec.asrSaved) != 1 || rec.asrKeys[0] != "typed" || v.asrSecret != "" {
+	if err := tt.Click("保存并启用"); err != nil || len(rec.asrSaved) != 1 || rec.asrKeys[0] != "typed" || v.asrSecret != "" {
 		t.Fatalf("save: %v %+v %q", err, rec, v.asrSecret)
 	}
 	if err := tt.Click("删除凭据"); err != nil || rec.asrDeleted != 1 {
 		t.Fatalf("delete: %v", err)
 	}
-	// Feedback shows for the draft it describes only.
 	v.Snapshot.ASRFeedback, v.Snapshot.ASRFeedbackOK, v.Snapshot.ASRFeedbackFor = "连接成功", true, v.ASR
 	tt.Frame()
 	if !tt.HasText("连接成功") {
@@ -361,7 +490,7 @@ func TestRecognitionDropdownChoosesOnlineModel(t *testing.T) {
 func TestRecognitionDropdownChoosesWholeRecording(t *testing.T) {
 	var rec intents
 	v := testView(&rec)
-	v.Page = RecognitionPage
+	v.openSettings(settingsAITab)
 	tt := newTester(v)
 	_ = tt.Click("选择识别引擎")
 	_ = tt.Click("支付宝 MaaS")
@@ -373,21 +502,17 @@ func TestRecognitionDropdownChoosesWholeRecording(t *testing.T) {
 	}
 }
 
-// One provider's models share its key, so the drop-down lists providers
-// and the card chooses the model under one key field. Another provider
-// never gets the typed key, and switching back brings back what was
-// drafted for each provider: key, model and Omni address.
 func TestRecognitionKeepsKeysAcrossEngineSwitches(t *testing.T) {
 	var labels []string
 	for _, e := range asrEngines() {
 		labels = append(labels, e.Label)
 	}
-	if fmt.Sprint(labels) != "[Apple 本地（SpeechAnalyzer） 支付宝 MaaS 阿里云百炼 · Omni Realtime（WebSocket） 火山引擎豆包]" {
+	if fmt.Sprint(labels) != "[Apple 本地（SpeechAnalyzer） 支付宝 MaaS 阿里云百炼 · Omni Realtime（WebSocket） 火山引擎豆包 OpenAI 兼容接口（非流式）]" {
 		t.Fatalf("providers %q", labels)
 	}
 	var rec intents
 	v := testView(&rec)
-	v.Page = RecognitionPage
+	v.openSettings(settingsAITab)
 	tt := newTester(v)
 	provider := func(label string) {
 		t.Helper()
@@ -439,8 +564,6 @@ func TestRecognitionKeepsKeysAcrossEngineSwitches(t *testing.T) {
 	}
 }
 
-// An empty key field says when the keychain already holds a key, looking
-// each account up once and never one that cannot hold a key yet.
 func TestKeyFieldsShowSavedKeys(t *testing.T) {
 	var rec intents
 	v := testView(&rec)
@@ -466,17 +589,16 @@ func TestKeyFieldsShowSavedKeys(t *testing.T) {
 	if jevAccount(jev.Config{}) == "" {
 		t.Fatal("default Jev account")
 	}
-	// The recognition page asks about the drafted engine's account.
-	v.Page = RecognitionPage
+	v.openSettings(settingsAITab)
+	v.Snapshot.Permissions = allGranted()
 	v.ASR = asr.Choices[5].Config
 	v.Snapshot.ASR = v.ASR
 	v.Loaded = true
 	tt := newTester(v)
 	tt.Frame()
 	if !slices.Contains(rec.keyChecks, "asr:doubao") {
-		t.Fatalf("recognition page did not look up its key: %v", rec.keyChecks)
+		t.Fatalf("recognition section did not look up its key: %v", rec.keyChecks)
 	}
-	// The status names the saved provider, not always Alipay.
 	if !tt.HasText("在线识别 · 火山引擎豆包") || tt.HasText("在线识别 · 支付宝 MaaS") {
 		t.Fatalf("status %q", tt.Texts())
 	}
@@ -485,7 +607,7 @@ func TestKeyFieldsShowSavedKeys(t *testing.T) {
 func TestRecognitionOmniKeepsProviderCredentialsSeparate(t *testing.T) {
 	var rec intents
 	v := testView(&rec)
-	v.Page = RecognitionPage
+	v.openSettings(settingsAITab)
 	v.ASR = asr.Choices[1].Config
 	v.asrSecret = "alipay-key"
 	tt := newTester(v)
@@ -499,7 +621,7 @@ func TestRecognitionOmniKeepsProviderCredentialsSeparate(t *testing.T) {
 	if v.ASR.Endpoint != "" || v.ASR.Model != "qwen3.8-omni-flash-realtime" || v.omniRegion != 0 {
 		t.Fatalf("Omni defaults: %+v region %d", v.ASR, v.omniRegion)
 	}
-	if err := tt.Click("保存设置"); err != nil || len(rec.asrSaved) != 1 {
+	if err := tt.Click("保存并启用"); err != nil || len(rec.asrSaved) != 1 {
 		t.Fatalf("save without a workspace: %v %+v", err, rec)
 	}
 	v.omniWorkspace = "ws-demo"
@@ -515,7 +637,7 @@ func TestRecognitionOmniKeepsProviderCredentialsSeparate(t *testing.T) {
 	if err := tt.Click("测试连接"); err != nil || len(rec.asrTested) != 1 || rec.asrTested[0] != v.ASR {
 		t.Fatalf("test workspace endpoint: %v %+v", err, rec.asrTested)
 	}
-	if err := tt.Click("保存设置"); err != nil || len(rec.asrSaved) != 2 || rec.asrSaved[1] != v.ASR || rec.asrKeys[1] != "omni-key" {
+	if err := tt.Click("保存并启用"); err != nil || len(rec.asrSaved) != 2 || rec.asrSaved[1] != v.ASR || rec.asrKeys[1] != "omni-key" {
 		t.Fatalf("save Omni: %v %+v", err, rec)
 	}
 	if err := tt.Click("自定义"); err != nil || !tt.HasText("WebSocket 地址") || tt.HasText("工作空间 ID") || v.ASR.Endpoint == "" {
@@ -533,7 +655,7 @@ func TestRecognitionOmniKeepsProviderCredentialsSeparate(t *testing.T) {
 	}
 }
 
-func TestSidebarQuitsUnlessInstalling(t *testing.T) {
+func TestHeaderQuitsUnlessInstalling(t *testing.T) {
 	var rec intents
 	v := testView(&rec)
 	tt := newTester(v)
@@ -562,8 +684,8 @@ func TestWaveLevelsMirrorNewestAtCentre(t *testing.T) {
 	}
 }
 
-// TestSnapshots writes every page as PNG when GOVOICE_UI_SNAPSHOTS names a
-// directory, for visual review against the design reference.
+// TestSnapshots writes light and dark PNG renders of every key view when
+// GOVOICE_UI_SNAPSHOTS names a directory, for visual review against the reference.
 func TestSnapshots(t *testing.T) {
 	dir := os.Getenv("GOVOICE_UI_SNAPSHOTS")
 	if dir == "" {
@@ -572,20 +694,38 @@ func TestSnapshots(t *testing.T) {
 	var rec intents
 	v := testView(&rec)
 	s := &v.Snapshot
-	s.Selected, s.Ready, s.Firmware, s.Phase, s.SpeechActive = "6F1C-22A0", true, "1.2.0", "recording", true
-	s.Connection, s.Model, s.Status = "Connected; ATT payload ≥182 B", "zh-CN model warmed", "Credential saved in Keychain"
+	now := time.Date(2026, 3, 12, 16, 20, 0, 0, time.Local)
+	s.Now = now
+	s.Selected, s.Ready, s.Firmware, s.BundledFirmware, s.Phase = "6F1C-22A0", true, "1.2.0", "1.2.0", "ready"
+	s.Connection, s.Model = "Connected; ATT payload ≥182 B", "zh-CN model warmed"
+	s.Hotkey = "shift+option"
+	s.Learn = true
+	s.Permissions = allGranted()
 	s.Devices = []Device{{ID: "6F1C-22A0", Name: "FoloToy AI Passport"}, {ID: "91AB-07CC", Name: "Yi Yan"}}
-	s.Partial, s.Original = "今天我们介绍自定义声音", "今天我们介绍自定义声音。只需几秒钟的音频即可克隆你的声音。"
+	s.Terms = []vocabulary.Term{
+		{Term: "伊言", NormalizedTerm: "伊言", Source: "manual", Weight: 50, Locked: true},
+		{Term: "SpeechAnalyzer", NormalizedTerm: "speechanalyzer", Source: "auto", Weight: 30},
+		{Term: "私域宝", NormalizedTerm: "私域宝", Source: "auto", Weight: 30},
+	}
+	s.History = []history.Entry{
+		{ID: 7, Started: now.Add(-18 * time.Minute), Duration: 18000, Source: "badge", Engine: "Apple 本地", State: history.Inserted, Original: "今天把五条铁律重构后的界面效果同步给团队", Inserted: "今天把五条铁律重构后的界面效果同步给团队，首屏直接交账，所有高级参数全部折叠。"},
+		{ID: 6, Started: now.Add(-2 * time.Hour), Duration: 34000, Source: "hotkey", Engine: "Apple 本地", State: history.Inserted, Original: "下午三点复盘门店增长数据", Inserted: "下午三点复盘门店增长数据，重点看流失临界客唤醒后的实际到店回流和复购金额，不看虚高过程指标。"},
+		{ID: 5, Started: now.Add(-26 * time.Hour), Duration: 42000, Source: "badge", Engine: "Apple 本地", State: history.Inserted, Inserted: strings.Repeat("昨晚整理完客户现场调研纪要并拆解成三个小场景推进，先在种子店跑通纯增量账单。", 5)},
+		{ID: 4, Started: now.Add(-50 * time.Hour), Duration: 65000, Source: "hotkey", Engine: "Apple 本地", State: history.Inserted, Inserted: strings.Repeat("本周核心目标：默认最优配置一键开跑，消除多余确认弹窗和工程术语。", 12)},
+		{ID: 3, Started: now.Add(-74 * time.Hour), Duration: 28000, Source: "badge", Engine: "Apple 本地", State: history.Inserted, Inserted: strings.Repeat("把音频硬件双通道兜底讲清楚，工牌未连时热键直接接管。", 6)},
+		{ID: 2, Started: now.Add(-98 * time.Hour), Duration: 36000, Source: "hotkey", Engine: "Apple 本地", State: history.Inserted, Inserted: strings.Repeat("客成团队半小时完成标准交付，把标杆话术沉淀为默认模板。", 8)},
+		{ID: 1, Started: now.Add(-122 * time.Hour), Duration: 22000, Source: "badge", Engine: "Apple 本地", State: history.Inserted, Inserted: strings.Repeat("新客前十五天自然回流不计入 AI 增量，只算沉睡唤醒。", 5)},
+	}
 	for i := range s.Meter.Bins {
 		s.Meter.Bins[i] = []float64{0.01, 0.04, 0.12, 0.3, 0.08, 0.5, 0.2, 0.02}[i%8]
 	}
-	s.Meter.Bins[31], s.Meter.RMS, s.Meter.Peak, s.Meter.Frames = 0.62, 0.18, 0.62, 214
-	s.Meter.Received = 214
-	s.Terms = []vocabulary.Term{{Term: "Go Voice", NormalizedTerm: "go voice", Source: "manual", Weight: 50, Locked: true}, {Term: "SpeechAnalyzer", NormalizedTerm: "speechanalyzer", Source: "ai", Weight: 30}}
+	s.Meter.Bins[31], s.Meter.RMS, s.Meter.Peak, s.Meter.Frames, s.Meter.Received = 0.62, 0.18, 0.62, 214, 214
 	if b, err := os.ReadFile("../../resources/logo.png"); err == nil {
 		v.AppIcon, _ = ui.DecodeBitmap(b)
 	}
-	tt := newTester(v)
+
+	tt := ui.NewTester(v.Draw, 1120, 840)
+	tt.SetTitleBar(ui.TitleBar{Height: TitleBarHeight, Left: 78})
 	tt.SetScale(2)
 	write := func(name string) {
 		tt.Frame()
@@ -598,23 +738,48 @@ func TestSnapshots(t *testing.T) {
 		}
 		f.Close()
 	}
-	s.Permissions = permission.Set{permission.Bluetooth: permission.Granted, permission.Speech: permission.Undetermined, permission.Accessibility: permission.Denied, permission.Automation: permission.Unknown}
-	for i := range pages {
-		v.Page = i
-		write(pages[i].id)
-	}
-	s.Permissions = permission.Set{permission.Bluetooth: permission.Granted, permission.Speech: permission.Granted, permission.Accessibility: permission.Granted, permission.Automation: permission.Granted}
-	v.Page = 0
-	for _, phase := range []string{"ready", "refining"} {
-		s.Phase = phase
-		write("voice-" + phase)
-	}
+
+	// Light mode review set.
+	s.Appearance = AppearanceLight
+	v.Page = VoicePage
+	write("overview-light")
+
+	v.Page = HistoryPage
+	write("history-light")
+
+	v.Page = VocabularyPage
+	v.vocabTab = 0
+	write("vocabulary-light")
+
+	v.openSettings(settingsAITab)
+	write("settings-ai-light")
+
+	v.openSettings(settingsGeneralTab)
+	write("settings-general-light")
+
+	v.openSettings(settingsDeviceTab)
+	write("settings-device-light")
+
+	// Live recording state in Light mode.
+	v.Page = VoicePage
+	s.Phase, s.SpeechActive = "recording", true
+	s.Partial = "今天我们把首屏改成了交付账单，打开三秒就能看清累计字数和省下的时间"
+	write("overview-live-light")
+
+	// Dark mode review set.
+	s.Phase, s.SpeechActive, s.Partial = "ready", false, ""
+	s.Appearance = AppearanceDark
+	v.Page = VoicePage
+	write("overview-dark")
+
+	v.openSettings(settingsAITab)
+	write("settings-ai-dark")
 }
 
 func TestFirmwarePageShowsVersionsAndUpdate(t *testing.T) {
 	var rec intents
 	v := testView(&rec)
-	v.Page = FirmwarePage
+	v.openSettings(settingsDeviceTab)
 	v.Snapshot.Firmware = "0.1.0"
 	v.Snapshot.BundledFirmware = "0.2.0"
 	tt := newTester(v)
@@ -625,7 +790,7 @@ func TestFirmwarePageShowsVersionsAndUpdate(t *testing.T) {
 		t.Fatalf("update notice missing: %q", tt.Texts())
 	}
 	if !tt.HasText("更新") {
-		t.Fatalf("sidebar badge missing: %q", tt.Texts())
+		t.Fatalf("settings device tab update badge missing: %q", tt.Texts())
 	}
 	v.Snapshot.Firmware = "0.2.0"
 	tt = newTester(v)
@@ -637,7 +802,7 @@ func TestFirmwarePageShowsVersionsAndUpdate(t *testing.T) {
 func TestFirmwareErrorShowsCodeAndStage(t *testing.T) {
 	var rec intents
 	v := testView(&rec)
-	v.Page = FirmwarePage
+	v.openSettings(settingsDeviceTab)
 	v.Snapshot.Install = firmware.State{Phase: "error", HelperReady: true, ErrorCode: "PREFLIGHT_READ_UNAVAILABLE", FailedStage: "preflight", Message: firmware.ErrorLabel("PREFLIGHT_READ_UNAVAILABLE")}
 	tt := newTester(v)
 	if !tt.HasText("错误码 PREFLIGHT_READ_UNAVAILABLE · 失败阶段：安装前检查") {
@@ -665,17 +830,23 @@ func TestPermissionsOnboardingActions(t *testing.T) {
 	if len(rec.requested) == 0 || rec.requested[0] != permission.Speech || len(rec.settings) == 0 || rec.settings[0] != permission.Bluetooth {
 		t.Fatalf("intents %+v", rec)
 	}
-	if !tt.HasText("1 / 3") {
+	if !tt.HasText("必需权限已就绪 1 / 3") {
 		t.Fatalf("summary: %q", tt.Texts())
+	}
+	// Once all required grants succeed, onboarding offers 1-click return to Overview.
+	v.Snapshot.Permissions = allGranted()
+	tt.Frame()
+	if err := tt.Click("开始使用"); err != nil || v.Page != VoicePage {
+		t.Fatalf("onboarding done: %v page=%d", err, v.Page)
 	}
 }
 
-func TestGeneralPageTogglesOpenAtLogin(t *testing.T) {
+func TestGeneralTabTogglesOpenAtLogin(t *testing.T) {
 	var rec intents
 	v := testView(&rec)
 	tt := newTester(v)
-	if err := tt.Click("通用"); err != nil || v.Page != GeneralPage {
-		t.Fatalf("navigate: %v page %d", err, v.Page)
+	if err := tt.Click("配置"); err != nil || v.Page != SettingsPage || v.settingsTab != settingsGeneralTab {
+		t.Fatalf("navigate: %v page %d tab %d", err, v.Page, v.settingsTab)
 	}
 	if err := tt.Click("登录时打开伊言"); err != nil || len(rec.login) != 1 || !rec.login[0] {
 		t.Fatalf("enable: %v %v", err, rec.login)
@@ -692,10 +863,10 @@ func TestGeneralPageTogglesOpenAtLogin(t *testing.T) {
 	}
 }
 
-func TestGeneralPageChoosesHotkeyAndAsksForMicrophone(t *testing.T) {
+func TestGeneralTabChoosesHotkeyAndAsksForMicrophone(t *testing.T) {
 	var rec intents
 	v := testView(&rec)
-	v.Page = GeneralPage
+	v.openSettings(settingsGeneralTab)
 	v.Snapshot.Hotkey = "shift+option"
 	tt := newTester(v)
 	if !tt.HasText("按住说话") {
@@ -727,16 +898,15 @@ func TestGeneralPageChoosesHotkeyAndAsksForMicrophone(t *testing.T) {
 	}
 }
 
-func TestGeneralPageCustomHotkey(t *testing.T) {
+func TestGeneralTabCustomHotkey(t *testing.T) {
 	var rec intents
 	v := testView(&rec)
-	v.Page = GeneralPage
+	v.openSettings(settingsGeneralTab)
 	v.Snapshot.Hotkey = "shift+option"
 	tt := newTester(v)
 	if tt.HasText("组合键") {
 		t.Fatal("picker open for a preset")
 	}
-	// Opening the picker keeps the chord in use.
 	if err := tt.Click("自定义"); err != nil || len(rec.hotkeys) != 1 || rec.hotkeys[0] != "shift+option" {
 		t.Fatalf("custom: %v %v", err, rec.hotkeys)
 	}
@@ -744,8 +914,6 @@ func TestGeneralPageCustomHotkey(t *testing.T) {
 	if !tt.HasText("组合键") {
 		t.Fatalf("picker: %q", tt.Texts())
 	}
-	// Adding Command saves the new chord; dropping to one modifier saves
-	// nothing and warns.
 	if err := tt.Click("⌘"); err != nil || rec.hotkeys[len(rec.hotkeys)-1] != "command+shift+option" {
 		t.Fatalf("add: %v %v", err, rec.hotkeys)
 	}
@@ -759,9 +927,8 @@ func TestGeneralPageCustomHotkey(t *testing.T) {
 	if !tt.HasText("至少选择两个修饰键，才不会和平时的打字冲突。") {
 		t.Fatalf("warning: %q", tt.Texts())
 	}
-	// A saved custom chord reopens the picker on it.
 	v2 := testView(&rec)
-	v2.Page = GeneralPage
+	v2.openSettings(settingsGeneralTab)
 	v2.Snapshot.Hotkey = "control+shift+option"
 	tt2 := newTester(v2)
 	if !tt2.HasText("组合键") {
@@ -769,14 +936,41 @@ func TestGeneralPageCustomHotkey(t *testing.T) {
 	}
 }
 
-func TestVocabularyJevTab(t *testing.T) {
+func TestAdvancedAISectionHoldsJevAndRouting(t *testing.T) {
 	var rec intents
 	v := testView(&rec)
-	v.Page = VocabularyPage
-	tt := newTester(v)
-	if err := tt.Click("Jev 判断"); err != nil {
-		t.Fatal(err)
+	v.openSettings(settingsAITab)
+	v.Snapshot.Config.Engine = "remote"
+	tt := ui.NewTester(v.Draw, 1120, 2000)
+	tt.SetDark(true)
+	tt.SetTitleBar(ui.TitleBar{Height: TitleBarHeight, Left: 78})
+	// Folded by default: neither Jev nor routing/wire options clutter the screen.
+	if tt.HasText("同音词判断") || tt.HasText("优先顺序") || tt.HasText("Responses") {
+		t.Fatalf("advanced fields visible while collapsed: %q", tt.Texts())
 	}
+	if err := tt.Click("高级参数（接口格式、供应商路由、同音词校验）"); err != nil || !v.advancedAIOpen {
+		t.Fatalf("expand advanced: %v", err)
+	}
+	// Remote advanced wire format & routing work inside Advanced.
+	if err := tt.Click("Responses"); err != nil || v.Config.API != refinement.APIResponses {
+		t.Fatalf("api: %v %q", err, v.Config.API)
+	}
+	if err := tt.Click("以流式请求"); err != nil || !v.Config.Stream {
+		t.Fatalf("stream: %v %+v", err, v.Config)
+	}
+	if err := tt.Click("不允许其他供应商"); err != nil || !v.Config.ProviderStrict {
+		t.Fatalf("strict: %v %+v", err, v.Config)
+	}
+	v.Config.Endpoint, v.Config.Model = "https://provider.example/v1", "m"
+	v.Config.ProviderOrder = "antdigital, bigmodel"
+	tt.Frame()
+	if err := tt.Click("保存高级参数"); err != nil || rec.configure != 1 {
+		t.Fatalf("save advanced: %v", err)
+	}
+	if got := rec.configured[0]; !got.Stream || got.ProviderOrder != "antdigital, bigmodel" || !got.ProviderStrict || got.API != refinement.APIResponses {
+		t.Fatalf("saved %+v", got)
+	}
+	// Jev homophone checker works cleanly inside Advanced.
 	if tt.HasText("api.typesafe.ai") {
 		t.Fatal("privacy notice while off")
 	}
@@ -793,70 +987,13 @@ func TestVocabularyJevTab(t *testing.T) {
 	if !tt.HasText("发送到 maas-api.antdigital.com") {
 		t.Fatalf("privacy notice names the provider: %q", tt.Texts())
 	}
-	if err := tt.Click("测试连接"); err != nil || len(rec.jevTested) != 1 || rec.jevTested[0].Model != "jev-1.13" {
-		t.Fatalf("test: %v %v", err, rec.jevTested)
-	}
-	if err := tt.Click("保存设置"); err != nil || len(rec.jevSaved) != 1 || !rec.jevSaved[0].Enabled || rec.jevSaved[0].Endpoint != "https://maas-api.antdigital.com/v1/systemone" {
-		t.Fatalf("save: %v %+v", err, rec.jevSaved)
+	if err := tt.Click("保存校验设置"); err != nil || len(rec.jevSaved) != 1 || !rec.jevSaved[0].Enabled || rec.jevSaved[0].Endpoint != "https://maas-api.antdigital.com/v1/systemone" {
+		t.Fatalf("save jev: %v %+v", err, rec.jevSaved)
 	}
 	v.Snapshot.JevFeedback, v.Snapshot.JevFeedbackOK, v.Snapshot.JevFeedbackFor = "设置已保存", true, v.Jev
 	tt.Frame()
 	if !tt.HasText("设置已保存") {
 		t.Fatalf("feedback: %q", tt.Texts())
-	}
-	if err := tt.Click("删除凭据"); err != nil || rec.jevDeleted != 1 {
-		t.Fatalf("delete: %v %d", err, rec.jevDeleted)
-	}
-}
-
-func TestRefinementStreamAndProviderRoutingDraft(t *testing.T) {
-	var rec intents
-	v := testView(&rec)
-	v.Page = RefinementPage
-	tt := newTester(v)
-	for _, text := range []string{"OpenAI 兼容接口", "供应商路由", "流式输出", "测试连接", "保存到钥匙串", "端点", "API key"} {
-		if text != "OpenAI 兼容接口" && tt.HasText(text) {
-			t.Fatalf("local engine shows %q", text)
-		}
-	}
-	if !tt.HasText("保存设置") {
-		t.Fatalf("local engine has no save: %q", tt.Texts())
-	}
-	if err := tt.Click("OpenAI 兼容接口"); err != nil || v.Config.Engine != "remote" {
-		t.Fatalf("engine: %v %+v", err, v.Config)
-	}
-	tt.Frame()
-	if !tt.HasText("供应商路由") || !tt.HasText("流式输出") || tt.HasText("优先顺序") {
-		t.Fatalf("texts %q", tt.Texts())
-	}
-	if err := tt.Click("供应商路由"); err != nil || !v.routingOpen {
-		t.Fatalf("routing: %v", err)
-	}
-	tt.Frame()
-	if !tt.HasText("优先顺序") {
-		t.Fatalf("routing not expanded: %q", tt.Texts())
-	}
-	if err := tt.Click("供应商路由"); err != nil || v.routingOpen {
-		t.Fatalf("fold: %v", err)
-	}
-	if err := tt.Click("供应商路由"); err != nil || !v.routingOpen {
-		t.Fatalf("expand: %v", err)
-	}
-	tt.Frame()
-	if err := tt.Click("以流式请求"); err != nil || !v.Config.Stream {
-		t.Fatalf("stream: %v %+v", err, v.Config)
-	}
-	if err := tt.Click("不允许其他供应商"); err != nil || !v.Config.ProviderStrict {
-		t.Fatalf("strict: %v %+v", err, v.Config)
-	}
-	v.Config.Endpoint, v.Config.Model = "https://provider.example/v1", "m"
-	v.Config.ProviderOrder = "antdigital, bigmodel"
-	tt.Frame()
-	if err := tt.Click("保存设置"); err != nil || rec.configure != 1 {
-		t.Fatalf("save: %v", err)
-	}
-	if got := rec.configured[0]; !got.Stream || got.ProviderOrder != "antdigital, bigmodel" || !got.ProviderStrict {
-		t.Fatalf("saved %+v", got)
 	}
 }
 
@@ -868,5 +1005,204 @@ func TestDisplayDeviceNameMapsCachedBluetoothNames(t *testing.T) {
 	}
 	if got := DisplayDeviceName("FoloToy AI Passport"); got != "FoloToy AI Passport" {
 		t.Fatalf("other names must stay: %q", got)
+	}
+}
+
+func TestRecognitionOpenAIEngine(t *testing.T) {
+	var rec intents
+	v := testView(&rec)
+	v.openSettings(settingsAITab)
+	v.ASR = asr.Choices[1].Config
+	v.asrSecret = "alipay-key"
+	tt := newTester(v)
+	_ = tt.Click("选择识别引擎")
+	if err := tt.Click("OpenAI 兼容接口（非流式）"); err != nil || v.ASR.Engine != asr.EngineOpenAI {
+		t.Fatalf("choose OpenAI: %v %+v", err, v.ASR)
+	}
+	if v.asrSecret != "" || !tt.HasText("识别端点") || !tt.HasText("识别模型") {
+		t.Fatalf("OpenAI form or leaked key: %q", tt.Texts())
+	}
+	v.ASR.Endpoint = "https://nvssh.catke.com/v1"
+	v.ASR.Model = "qwen3-asr-1.7b"
+	v.asrSecret = "openai-key"
+	tt.Frame()
+	if !slices.Contains(rec.keyChecks, "asr:openai:https://nvssh.catke.com/v1") {
+		t.Fatalf("key check not requested: %v", rec.keyChecks)
+	}
+	if err := tt.Click("测试连接"); err != nil || len(rec.asrTested) != 1 || rec.asrTested[0] != v.ASR {
+		t.Fatalf("test OpenAI: %v %+v", err, rec.asrTested)
+	}
+	if err := tt.Click("保存并启用"); err != nil || len(rec.asrSaved) != 1 || rec.asrSaved[0] != v.ASR || rec.asrKeys[0] != "openai-key" {
+		t.Fatalf("save OpenAI: %v %+v", err, rec)
+	}
+}
+
+func TestGeneralTabSwitchesAppearance(t *testing.T) {
+	var rec intents
+	v := testView(&rec)
+	v.openSettings(settingsGeneralTab)
+	tt := newTester(v)
+
+	if err := tt.Click("浅色"); err != nil {
+		t.Fatalf("click light: %v", err)
+	}
+	if !slices.Equal(rec.appearances, []string{AppearanceLight}) {
+		t.Fatalf("appearances after light = %v", rec.appearances)
+	}
+	v.Snapshot.Appearance = AppearanceLight
+	tt.Frame()
+	lightPx := tt.Image().RGBAAt(1110, 10)
+	if lightPx.R < 225 || lightPx.G < 225 || lightPx.B < 235 {
+		t.Fatalf("light canvas pixel = %+v, want luminous alabaster-blue", lightPx)
+	}
+
+	if err := tt.Click("深色"); err != nil {
+		t.Fatalf("click dark: %v", err)
+	}
+	v.Snapshot.Appearance = AppearanceDark
+	tt.SetDark(false)
+	tt.Frame()
+	darkPx := tt.Image().RGBAAt(1110, 10)
+	if darkPx.R > 30 || darkPx.G > 30 || darkPx.B > 35 {
+		t.Fatalf("dark canvas pixel = %+v, want deep obsidian", darkPx)
+	}
+
+	if err := tt.Click("跟随系统"); err != nil {
+		t.Fatalf("click system: %v", err)
+	}
+	v.Snapshot.Appearance = AppearanceSystem
+	tt.SetDark(false)
+	tt.Frame()
+	sysLightPx := tt.Image().RGBAAt(1110, 10)
+	if sysLightPx.R < 225 || sysLightPx.G < 225 || sysLightPx.B < 235 {
+		t.Fatalf("system light canvas pixel = %+v, want luminous alabaster-blue", sysLightPx)
+	}
+	if !slices.Equal(rec.appearances, []string{AppearanceLight, AppearanceDark, AppearanceSystem}) {
+		t.Fatalf("appearances = %v", rec.appearances)
+	}
+}
+
+func TestDisplayStatusAndSubtleHeaderNotice(t *testing.T) {
+	for raw, want := range map[string]string{
+		"":                                      "",
+		"inserted":                              "",
+		"disabled":                              "",
+		"refined":                               "",
+		"Application exiting":                   "",
+		"Cancelled":                             "已取消",
+		"Empty transcription":                   "没有识别出文字",
+		"Speech cancelled or unavailable":       "语音识别不可用或已中断",
+		"Speech start timeout":                  "语音识别启动超时",
+		"Processing timeout":                    "识别或润色超时",
+		"Disconnected; transcript not inserted": "设备断开，文字没有插入",
+		"timeout; original retained":            "AI 润色超时，已保留原文",
+		"engine unavailable; original retained": "AI 润色暂不可用，已保留原文",
+		"fidelity fallback":                     "AI 润色偏离原意，已保留原文",
+		"clipboard only":                        "未能直接输入，文字已复制到剪贴板",
+		"clipboard only; modifiers held":        "修饰键未松开，文字已复制到剪贴板",
+		"clipboard only; target changed":        "目标窗口已切换，文字已复制到剪贴板",
+		"clipboard only; target unavailable":    "目标窗口不可用，文字已复制到剪贴板",
+		"公共词库暂不可用，已继续使用个人词库。 disabled":                   "公共词库暂不可用，已继续使用个人词库。",
+		"公共词库暂不可用，已继续使用个人词库。 timeout; original retained": "公共词库暂不可用，已继续使用个人词库。 AI 润色超时，已保留原文",
+	} {
+		if got := DisplayStatus(raw); got != want {
+			t.Errorf("DisplayStatus(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	var rec intents
+	v := testView(&rec)
+	dismissed := 0
+	v.Actions.DismissStatus = func() {
+		dismissed++
+		v.Snapshot.Status = ""
+	}
+	v.Snapshot.Permissions = allGranted()
+	tt := ui.NewTester(v.Draw, 1120, 840)
+	tt.SetTitleBar(ui.TitleBar{Height: TitleBarHeight, Left: 78})
+
+	// Routine outcomes ("inserted", "refined", "disabled") stay completely silent.
+	for _, s := range []string{"inserted", "refined", "disabled"} {
+		v.Snapshot.Status = s
+		tt.Frame()
+		if tt.HasText(s) {
+			t.Fatalf("routine status %q leaked into UI: %q", s, tt.Texts())
+		}
+	}
+
+	// Non-routine status renders in Chinese inside the top title bar (never over bottom content) and dismisses on click.
+	v.Snapshot.Status = "clipboard only"
+	tt.Frame()
+	if dir := os.Getenv("GOVOICE_UI_SNAPSHOTS"); dir != "" {
+		v.Snapshot.Appearance = AppearanceLight
+		tt.Frame()
+		if f, err := os.Create(filepath.Join(dir, "header-notice-light.png")); err == nil {
+			_ = png.Encode(f, tt.Image())
+			f.Close()
+		}
+	}
+	wantText := "未能直接输入，文字已复制到剪贴板"
+	rect, ok := tt.Find(wantText)
+	if !ok || tt.HasText("clipboard only") {
+		t.Fatalf("localized header notice missing: %q", tt.Texts())
+	}
+	if rect.Y+rect.H > TitleBarHeight {
+		t.Fatalf("notice rect %+v rendered outside title bar height %d", rect, TitleBarHeight)
+	}
+	if err := tt.Click(wantText); err != nil || dismissed != 1 || tt.HasText(wantText) {
+		t.Fatalf("dismiss notice: err=%v dismissed=%d texts=%q", err, dismissed, tt.Texts())
+	}
+}
+
+func TestVocabularyEditLearnAppStylesAndOnlineHotwordsControls(t *testing.T) {
+	var rec intents
+	v := testView(&rec)
+	var editLearnToggles []bool
+	var hotwordToggles []bool
+	var savedProfiles []learning.AppProfile
+	v.Actions.SetEditLearn = func(on bool) { editLearnToggles = append(editLearnToggles, on) }
+	v.Actions.SetOnlineHotwords = func(on bool) { hotwordToggles = append(hotwordToggles, on) }
+	v.Actions.PutAppProfile = func(p learning.AppProfile) { savedProfiles = append(savedProfiles, p) }
+
+	v.Page = VocabularyPage
+	v.Snapshot.Learn = true
+	v.Snapshot.EditLearn = true
+	v.Snapshot.CurrentAppID = "com.todesktop.230313mzl4w4u92"
+	v.Snapshot.CurrentAppName = "Cursor"
+	v.Snapshot.Terms = []vocabulary.Term{{Term: "Claude", NormalizedTerm: "claude", Source: "edit", Weight: 45}}
+	v.Snapshot.AppProfiles = []learning.AppProfile{{
+		AppID:       "com.todesktop.230313mzl4w4u92",
+		AppName:     "Cursor",
+		Style:       "中英文之间不加空格",
+		AutoLearned: true,
+		Enabled:     true,
+	}}
+
+	tt := newTester(v)
+	if !tt.HasText("改字学会") || !tt.HasText("插字后改字自动学习") {
+		t.Fatalf("missing edit-learn UI elements: %q", tt.Texts())
+	}
+	if err := tt.Click("开启插字后改字学习"); err != nil || !slices.Equal(editLearnToggles, []bool{false}) {
+		t.Fatalf("toggle edit-learn: err=%v got=%v", err, editLearnToggles)
+	}
+
+	// Switch to App Styles sub-tab.
+	if err := tt.Click("应用文风 · 1"); err != nil {
+		t.Fatalf("open app styles tab: %v", err)
+	}
+	if !tt.HasText("中英文之间不加空格") || !tt.HasText("自动归纳") {
+		t.Fatalf("app style row missing: %q", tt.Texts())
+	}
+
+	// Switch to AI Settings with Doubao ASR selected and toggle Online Hotwords.
+	v.Page = SettingsPage
+	v.settingsTab = settingsAITab
+	v.ASR = asr.Choices[5].Config // Doubao Seed-ASR 2.0
+	tt.Frame()
+	if !tt.HasText("动态热词增强") {
+		t.Fatalf("online hotwords row missing for Doubao: %q", tt.Texts())
+	}
+	if err := tt.Click("向在线识别发送个人高频热词"); err != nil || !slices.Equal(hotwordToggles, []bool{true}) {
+		t.Fatalf("toggle online hotwords: err=%v got=%v", err, hotwordToggles)
 	}
 }

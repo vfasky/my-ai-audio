@@ -31,6 +31,9 @@ func TestHUDLineWordsAndPreviewFollowPhase(t *testing.T) {
 		{Snapshot{Phase: "finalizing", Partial: "你好世界"}, "正在识别…", "你好世界", ""},
 		{Snapshot{Phase: "refining", Partial: "你好", Original: "你好。"}, "AI 润色中…  可直接插入原文", "", "你好。"},
 		{Snapshot{Phase: "ready", Status: "已取消", Partial: "旧文字"}, "已取消", "", ""},
+		{Snapshot{Phase: "ready", Status: "Cancelled"}, "已取消", "", ""},
+		{Snapshot{Phase: "ready", Status: "Empty transcription"}, "没有识别出文字", "", ""},
+		{Snapshot{Phase: "ready", Status: "inserted"}, "等待语音", "", ""},
 	}
 	for _, c := range cases {
 		if line, words, preview := hudLine(c.s), hudWords(c.s), hudPreview(c.s); line != c.line || words != c.words || preview != c.preview {
@@ -129,5 +132,27 @@ func TestHUDOffersToUndoLearnedWords(t *testing.T) {
 	}
 	if learnedLine([]string{"A1", "Bx"}) != "「A1」「Bx」已加入词库" {
 		t.Fatal(learnedLine([]string{"A1", "Bx"}))
+	}
+}
+
+func TestHUDFollowsLightAndDarkAppearance(t *testing.T) {
+	var rec intents
+	v := testView(&rec)
+	v.Snapshot.SpeechActive, v.Snapshot.Phase, v.Snapshot.Partial = true, "recording", "浅色胶囊测试"
+	v.Snapshot.Appearance = AppearanceLight
+	tt := ui.NewTester(v.DrawHUD, HUDWidth, HUDHeight)
+	tt.SetDark(true)
+	tt.Frame()
+	// Sample inside the capsule near its bottom-center.
+	lightPx := tt.Image().RGBAAt(HUDWidth/2, HUDHeight-14)
+	if lightPx.A < 200 || lightPx.R < 220 || lightPx.G < 220 || lightPx.B < 220 {
+		t.Fatalf("light HUD pixel = %+v, want bright light capsule", lightPx)
+	}
+	v.Snapshot.Appearance = AppearanceDark
+	tt.SetDark(false)
+	tt.Frame()
+	darkPx := tt.Image().RGBAAt(HUDWidth/2, HUDHeight-14)
+	if darkPx.A < 200 || darkPx.R > 40 || darkPx.G > 40 || darkPx.B > 40 {
+		t.Fatalf("dark HUD pixel = %+v, want dark capsule", darkPx)
 	}
 }

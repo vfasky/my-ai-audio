@@ -14,6 +14,7 @@ import (
 	"github.com/vfasky/my-ai-audio/gui/internal/asr"
 	"github.com/vfasky/my-ai-audio/gui/internal/history"
 	appui "github.com/vfasky/my-ai-audio/gui/internal/ui"
+	"github.com/vfasky/my-ai-audio/gui/internal/vocabulary"
 )
 
 // historyCheckpoint is how often a running session's words are saved, so
@@ -209,18 +210,14 @@ func cancelState(reason string) (string, string) {
 		return history.Cancelled, "已取消"
 	case "Application exiting":
 		return history.Failed, "伊言在本次语音结束前退出"
-	case "Disconnected; transcript not inserted":
-		return history.Failed, "设备断开，文字没有插入"
-	case "Processing timeout":
-		return history.Failed, "识别或润色超时"
-	case "Speech start timeout":
-		return history.Failed, "语音识别启动超时"
-	case "Empty transcription":
-		return history.Failed, "没有识别出文字"
-	case "Device error":
-		return history.Failed, "设备出错"
 	case "":
 		return history.Failed, "未完成"
+	}
+	if strings.HasPrefix(reason, "已取消") {
+		return history.Cancelled, reason
+	}
+	if zh := appui.DisplayStatus(reason); zh != "" {
+		return history.Failed, zh
 	}
 	return history.Failed, reason
 }
@@ -259,6 +256,45 @@ func (a *application) clearHistory() {
 	a.flush()
 }
 
+func (a *application) correctHistory(req appui.HistoryCorrection) {
+	to := strings.TrimSpace(req.To)
+	if to == "" {
+		return
+	}
+	h := a.history
+	if h == nil || (h.run != 0 && req.EntryID == h.run) {
+		return
+	}
+	resolvedFrom := strings.Join(strings.Fields(req.From), " ")
+	updatedEntry := false
+	now := time.Now()
+	h.store.Update(req.EntryID, now, func(e *history.Entry) {
+		next, fromUsed, changed := vocabulary.ReplaceSpan(e.Text(), req.StartRune, req.EndRune, req.From, to, req.SaveRule)
+		if fromUsed != "" {
+			resolvedFrom = fromUsed
+		}
+		if changed && e.ReplaceText(next) {
+			updatedEntry = true
+		}
+	})
+	if !updatedEntry {
+		return
+	}
+	h.save(now)
+	a.syncHistory()
+	a.updateTray()
+	if req.SaveRule && resolvedFrom != "" && resolvedFrom != to {
+		if err := a.store.LearnCorrection(resolvedFrom, to); err != nil {
+			a.setStatus(vocabularyError(err))
+		} else {
+			a.store.BoostTerm(to, a.currentAppID, 2.0, now)
+			a.saveVocabulary()
+			a.mark(paintCatalog)
+		}
+	}
+	a.flush()
+}
+
 // showHistory opens the main window on the history page.
 func (a *application) showHistory() {
 	a.view.Page = appui.HistoryPage
@@ -289,7 +325,7 @@ func (a *application) recentMenu() []*mygo.MenuItem {
 			text := e.Text()
 			items = append(items, &mygo.MenuItem{Label: trayLabel(e, now), ToolTip: "复制这段文字", Click: func(*mygo.MenuItem, *mygo.Window) {
 				if copyText(text) != nil {
-					a.view.Snapshot.Status = "无法复制到剪贴板"
+					a.setStatus("无法复制到剪贴板")
 					a.refresh()
 				}
 			}})

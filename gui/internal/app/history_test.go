@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,13 +12,20 @@ import (
 	"github.com/vfasky/my-ai-audio/gui/internal/history"
 	"github.com/vfasky/my-ai-audio/gui/internal/platform/bridge"
 	"github.com/vfasky/my-ai-audio/gui/internal/refinement"
+	appui "github.com/vfasky/my-ai-audio/gui/internal/ui"
+	"github.com/vfasky/my-ai-audio/gui/internal/vocabulary"
 )
 
 func historyApp(t *testing.T) *application {
 	t.Helper()
-	a := &application{directory: t.TempDir(), onboarded: true}
+	ctx, cancel := context.WithCancel(context.Background())
+	a := &application{ctx: ctx, stop: cancel, directory: t.TempDir(), onboarded: true}
 	a.config.Refinement = refinement.Config{Engine: "local", Mode: "off"}
 	a.loadHistory()
+	t.Cleanup(func() {
+		cancel()
+		a.flushHistory()
+	})
 	return a
 }
 
@@ -129,5 +137,122 @@ func TestEngineLimitsTheRecording(t *testing.T) {
 		if got := a.coordinator.LimitDuration(); got != want {
 			t.Fatalf("%s: %v", c.ID, got)
 		}
+	}
+}
+
+func TestStatusLifecycleClearsInsertedAndExpiresWarnings(t *testing.T) {
+	a := historyApp(t)
+
+	// Routine insertion leaves Snapshot.Status empty (never "inserted" or "disabled").
+	id := startMic(a)
+	a.effects(a.coordinator.MicEnd(id, time.Now()))
+	a.onSpeech(bridge.Event{Type: "final", SessionID: id, Text: "正常插入的一句话"})
+	if a.view.Snapshot.Status != "" {
+		t.Fatalf("status after off-mode refine = %q, want empty", a.view.Snapshot.Status)
+	}
+	a.onSpeech(bridge.Event{Type: "inserted", SessionID: id, Text: "inserted"})
+	if a.view.Snapshot.Status != "" {
+		t.Fatalf("status after normal insert = %q, want empty", a.view.Snapshot.Status)
+	}
+
+	// Refinement fallback warning survives a normal "inserted" event, expires after statusLinger, and does not resurrect.
+	a.config.Refinement = refinement.Config{Engine: "local", Mode: "light"}
+	id = startMic(a)
+	a.effects(a.coordinator.MicEnd(id, time.Now()))
+	long := strings.Repeat("超长语音内容测试。", refinement.MaxRunes/8+1)
+	a.onSpeech(bridge.Event{Type: "final", SessionID: id, Text: long})
+	if a.view.Snapshot.Status != longTextStatus {
+		t.Fatalf("status before insert = %q, want %q", a.view.Snapshot.Status, longTextStatus)
+	}
+	a.onSpeech(bridge.Event{Type: "inserted", SessionID: id, Text: "inserted"})
+	if a.view.Snapshot.Status != longTextStatus {
+		t.Fatalf("normal insert overwrote warning: got %q", a.view.Snapshot.Status)
+	}
+	a.expireStatus(time.Now().Add(statusLinger+time.Second), a.statusUntil)
+	if a.view.Snapshot.Status != "" {
+		t.Fatalf("expired status remained %q", a.view.Snapshot.Status)
+	}
+	a.syncSession()
+	if a.view.Snapshot.Status != "" {
+		t.Fatalf("syncSession resurrected status %q", a.view.Snapshot.Status)
+	}
+
+	// Clipboard fallback shows Chinese status while keeping history Reason prefix "clipboard" for state filtering.
+	a.config.Refinement.Mode = "off"
+	id = startMic(a)
+	a.effects(a.coordinator.MicEnd(id, time.Now()))
+	a.onSpeech(bridge.Event{Type: "final", SessionID: id, Text: "留存剪贴板"})
+	a.onSpeech(bridge.Event{Type: "inserted", SessionID: id, Text: "clipboard only; modifiers held"})
+	if a.view.Snapshot.Status != "修饰键未松开，文字已复制到剪贴板" {
+		t.Fatalf("clipboard status = %q", a.view.Snapshot.Status)
+	}
+	if h := a.view.Snapshot.History; len(h) == 0 || !strings.HasPrefix(h[0].Reason, "clipboard") {
+		t.Fatalf("history clipboard reason lost: %+v", h)
+	}
+
+	// Starting the next session clears any active notice immediately.
+	id = startMic(a)
+	if a.view.Snapshot.Status != "" {
+		t.Fatalf("new session did not clear status: %q", a.view.Snapshot.Status)
+	}
+	a.onSpeech(bridge.Event{Type: "partial", SessionID: id, Text: "中途报错"})
+	a.effects(a.coordinator.Cancel("Speech cancelled or unavailable"))
+	if a.view.Snapshot.Status != "语音识别不可用或已中断" {
+		t.Fatalf("cancel status = %q", a.view.Snapshot.Status)
+	}
+	if h := a.view.Snapshot.History; h[0].State != history.Failed || h[0].Reason != "语音识别不可用或已中断" {
+		t.Fatalf("history cancel reason = %+v", h[0])
+	}
+}
+
+func TestCorrectHistoryUpdatesEntryAndPersistsReplacementRule(t *testing.T) {
+	a := historyApp(t)
+	id := startMic(a)
+	a.effects(a.coordinator.MicEnd(id, time.Now()))
+	a.onSpeech(bridge.Event{Type: "final", SessionID: id, Text: "现在连的是孙立昌，我昨晚试了一下，好屌。"})
+	a.onSpeech(bridge.Event{Type: "inserted", SessionID: id, Text: "inserted"})
+
+	// Simulate an auto-learned mistake of the misheard name.
+	a.store.Learn([]string{"孙立昌"})
+	a.syncCatalog()
+
+	entryID := a.view.Snapshot.History[0].ID
+	a.correctHistory(appui.HistoryCorrection{
+		EntryID:   entryID,
+		StartRune: 5,
+		EndRune:   8,
+		From:      "孙立昌",
+		To:        "SiliconFlow",
+		SaveRule:  true,
+	})
+
+	got := a.view.Snapshot.History[0]
+	if got.Text() != "现在连的是SiliconFlow，我昨晚试了一下，好屌。" {
+		t.Fatalf("corrected history text = %q", got.Text())
+	}
+	if got.Original != "现在连的是孙立昌，我昨晚试了一下，好屌。" {
+		t.Fatalf("original transcript not preserved: %q", got.Original)
+	}
+	if a.store.Correct("再次测试孙立昌") != "再次测试SiliconFlow" {
+		t.Fatalf("replacement rule not active in store: %+v", a.store.Replacements)
+	}
+	if len(a.view.Snapshot.Replacements) != 1 || a.view.Snapshot.Replacements[0].From != "孙立昌" || a.view.Snapshot.Replacements[0].To != "SiliconFlow" {
+		t.Fatalf("snapshot replacements not synced: %+v", a.view.Snapshot.Replacements)
+	}
+	for _, term := range a.view.Snapshot.Terms {
+		if term.Term == "孙立昌" {
+			t.Fatalf("auto-learned wrong term remained in snapshot: %+v", a.view.Snapshot.Terms)
+		}
+	}
+
+	// Reload both files from disk to verify persistence.
+	a.flushHistory()
+	loadedHist, err := history.Load(filepath.Join(a.directory, "history.json"), time.Now())
+	if err != nil || len(loadedHist.Entries) != 1 || loadedHist.Entries[0].Text() != "现在连的是SiliconFlow，我昨晚试了一下，好屌。" {
+		t.Fatalf("persisted history: err=%v entries=%+v", err, loadedHist.Entries)
+	}
+	loadedVocab, err := vocabulary.Load(filepath.Join(a.directory, "vocabulary.json"))
+	if err != nil || loadedVocab.Correct("孙立昌") != "SiliconFlow" {
+		t.Fatalf("persisted vocabulary: err=%v vocab=%+v", err, loadedVocab)
 	}
 }

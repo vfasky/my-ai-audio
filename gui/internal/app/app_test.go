@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/vfasky/my-ai-audio/gui/internal/asr"
 	"github.com/vfasky/my-ai-audio/gui/internal/firmware"
 	"github.com/vfasky/my-ai-audio/gui/internal/jev"
@@ -624,5 +625,311 @@ func TestEncodePCMLine(t *testing.T) {
 	raw, err := base64.StdEncoding.DecodeString(cmd.PayloadBase64)
 	if err != nil || !bytes.Equal(raw, pcm) || cmd.PayloadBase64 != base64.StdEncoding.EncodeToString(pcm) {
 		t.Fatalf("payload %v", err)
+	}
+}
+
+func TestAppearancePersistsAndAppliesThemeSource(t *testing.T) {
+	var sources []mygo.ThemeSource
+	restore := setThemeSource
+	defer func() { setThemeSource = restore }()
+	setThemeSource = func(s mygo.ThemeSource) { sources = append(sources, s) }
+
+	dir := t.TempDir()
+	a := &application{directory: dir, permissions: permission.Set{}, installState: firmware.Initial()}
+	a.setAppearance(appui.AppearanceLight)
+	if a.view.Snapshot.Appearance != appui.AppearanceLight {
+		t.Fatalf("snapshot appearance = %q", a.view.Snapshot.Appearance)
+	}
+	a.setAppearance("invalid")
+	if a.view.Snapshot.Appearance != appui.AppearanceSystem {
+		t.Fatalf("normalized appearance = %q", a.view.Snapshot.Appearance)
+	}
+	a.setAppearance(appui.AppearanceDark)
+
+	raw, err := os.ReadFile(filepath.Join(dir, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved settings
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Appearance != appui.AppearanceDark {
+		t.Fatalf("saved appearance = %q", saved.Appearance)
+	}
+	want := []mygo.ThemeSource{mygo.ThemeLight, mygo.ThemeSystem, mygo.ThemeDark}
+	if len(sources) != len(want) {
+		t.Fatalf("sources = %v, want %v", sources, want)
+	}
+	for i := range want {
+		if sources[i] != want[i] {
+			t.Fatalf("sources = %v, want %v", sources, want)
+		}
+	}
+}
+
+func TestUnchangedPermissionReportSkipsCatalogRepaint(t *testing.T) {
+	a := &application{permissions: permission.Set{}, installState: firmware.Initial(), onboarded: true}
+	a.onSpeech(perm("speech", "granted"))
+	if a.paint&paintCatalog == 0 {
+		t.Fatal("initial permission report must mark catalog dirty")
+	}
+	a.paint = 0
+	a.onSpeech(perm("speech", "granted"))
+	if a.paint != 0 {
+		t.Fatalf("unchanged permission report marked dirty: %v", a.paint)
+	}
+}
+
+func TestLiveStateWakesSessionLoopOnlyOnActiveTransition(t *testing.T) {
+	a := &application{liveWake: make(chan struct{}, 1)}
+	a.setLiveState(true, true)
+	if !a.live.Load() || !a.bleStreaming.Load() || len(a.liveWake) != 1 {
+		t.Fatal("initial active transition did not wake session loop")
+	}
+	<-a.liveWake
+	a.setLiveState(true, false)
+	if !a.live.Load() || a.bleStreaming.Load() || len(a.liveWake) != 0 {
+		t.Fatal("already-active state queued redundant wakeup")
+	}
+	a.setLiveState(false, false)
+	if a.live.Load() || a.bleStreaming.Load() {
+		t.Fatal("inactive transition retained live state")
+	}
+}
+
+func TestMainWindowOptionsAlwaysOnTopAndMinimizable(t *testing.T) {
+	normal := mainWindowOptions(false, nil)
+	if !normal.AlwaysOnTop || normal.DisableMinimize || normal.Hidden {
+		t.Fatalf("normal launch window options = %+v", normal)
+	}
+	atLogin := mainWindowOptions(true, nil)
+	if !atLogin.AlwaysOnTop || atLogin.DisableMinimize || !atLogin.Hidden {
+		t.Fatalf("login launch window options = %+v", atLogin)
+	}
+}
+
+func TestAppMenuIncludesMinimize(t *testing.T) {
+	var walk func(items []*mygo.MenuItem) (hasEdit, hasMinimize bool)
+	walk = func(items []*mygo.MenuItem) (hasEdit, hasMinimize bool) {
+		for _, it := range items {
+			if it.Role == mygo.RoleCopy || it.Role == mygo.RolePaste {
+				hasEdit = true
+			}
+			if it.Role == mygo.RoleMinimize || it.Accelerator == "CmdOrCtrl+M" || it.Accelerator == "Cmd+M" {
+				hasMinimize = true
+			}
+			subEdit, subMin := walk(it.Submenu)
+			hasEdit = hasEdit || subEdit
+			hasMinimize = hasMinimize || subMin
+		}
+		return hasEdit, hasMinimize
+	}
+	hasEdit, hasMinimize := walk(appMenu().Items())
+	if !hasEdit {
+		t.Fatal("appMenu lost standard edit commands")
+	}
+	if !hasMinimize {
+		t.Fatal("appMenu does not expose minimize")
+	}
+}
+
+type fakeMainWindow struct {
+	shown           bool
+	minimized       bool
+	hidMiniaturized bool
+	focused         bool
+	alwaysOnTop     bool
+}
+
+func (f *fakeMainWindow) Show() {
+	f.shown = true
+	f.hidMiniaturized = false
+}
+
+func (f *fakeMainWindow) Hide() {
+	f.hidMiniaturized = f.minimized
+	f.shown = false
+	f.focused = false
+}
+
+func (f *fakeMainWindow) Minimize() {
+	f.minimized = true
+	f.focused = false
+}
+
+func (f *fakeMainWindow) Restore() {
+	if f.minimized {
+		f.minimized = false
+		f.hidMiniaturized = false
+	}
+}
+
+func (f *fakeMainWindow) Focus() {
+	f.shown = true
+	f.hidMiniaturized = false
+	f.focused = true
+}
+
+func (f *fakeMainWindow) SetAlwaysOnTop(v bool) { f.alwaysOnTop = v }
+func (f *fakeMainWindow) IsMinimized() bool     { return f.minimized }
+func (f *fakeMainWindow) IsVisible() bool       { return f.shown || (!f.hidMiniaturized && f.minimized) }
+
+func TestDockVisibilityTracksOpenMinimizedAndClosedWindow(t *testing.T) {
+	restoreDock := setDockVisible
+	restoreHasVisible := hasVisibleAppWindow
+	restoreLogin := openAtLogin
+	defer func() {
+		setDockVisible = restoreDock
+		hasVisibleAppWindow = restoreHasVisible
+		openAtLogin = restoreLogin
+	}()
+
+	dockVisible := false
+	auxVisible := false
+	setDockVisible = func(visible bool) { dockVisible = visible }
+	hasVisibleAppWindow = func() bool { return auxVisible }
+	openAtLogin = func() bool { return false }
+
+	win := &fakeMainWindow{}
+	a := &application{
+		testWindow:   win,
+		permissions:  permission.Set{permission.Bluetooth: permission.Granted, permission.Speech: permission.Granted, permission.Accessibility: permission.Granted},
+		onboarded:    true,
+		installState: firmware.Initial(),
+	}
+
+	// Showing the main window puts go-voice in the Dock.
+	a.showMain()
+	if !dockVisible || !win.IsVisible() || !win.focused || !win.alwaysOnTop {
+		t.Fatalf("after showMain: dock=%v visible=%v focused=%v top=%v", dockVisible, win.IsVisible(), win.focused, win.alwaysOnTop)
+	}
+
+	// Minimizing keeps the app in the Dock, and clicking the Dock icon / tray restores it.
+	win.Minimize()
+	a.syncDock()
+	if !dockVisible || !win.IsMinimized() || !win.IsVisible() {
+		t.Fatalf("while minimized: dock=%v minimized=%v visible=%v", dockVisible, win.IsMinimized(), win.IsVisible())
+	}
+	a.showMain()
+	if !dockVisible || win.IsMinimized() || !win.focused {
+		t.Fatalf("after restore via showMain: dock=%v minimized=%v focused=%v", dockVisible, win.IsMinimized(), win.focused)
+	}
+
+	// Closing hides the main window and removes the Dock icon.
+	a.closeMain()
+	if dockVisible || win.IsVisible() {
+		t.Fatalf("after closeMain: dock=%v visible=%v", dockVisible, win.IsVisible())
+	}
+
+	// Closing while minimized also hides the window and removes the Dock icon,
+	// and reopening restores it unminimized.
+	a.showMain()
+	win.Minimize()
+	a.closeMain()
+	if dockVisible || win.IsVisible() {
+		t.Fatalf("after closing minimized window: dock=%v visible=%v", dockVisible, win.IsVisible())
+	}
+	a.showMain()
+	if !dockVisible || win.IsMinimized() || !win.IsVisible() {
+		t.Fatalf("after reopening closed-minimized window: dock=%v minimized=%v visible=%v", dockVisible, win.IsMinimized(), win.IsVisible())
+	}
+
+	// An open auxiliary non-panel window (such as the updater) keeps the Dock icon until it closes.
+	auxVisible = true
+	a.closeMain()
+	if !dockVisible {
+		t.Fatal("expected Dock icon to stay visible while auxiliary window is open")
+	}
+	auxVisible = false
+	a.syncDock()
+	if dockVisible {
+		t.Fatal("expected Dock icon to hide once auxiliary window also closed")
+	}
+
+	// Launched at login with hidden window stays out of the Dock until onboarding or user opens it.
+	loginWin := &fakeMainWindow{}
+	atLoginApp := &application{
+		atLogin:      true,
+		testWindow:   loginWin,
+		permissions:  permission.Set{},
+		installState: firmware.Initial(),
+	}
+	atLoginApp.syncDock()
+	if dockVisible || loginWin.IsVisible() {
+		t.Fatalf("at login before onboarding: dock=%v visible=%v", dockVisible, loginWin.IsVisible())
+	}
+	atLoginApp.onBluetooth(perm("bluetooth", "granted"))
+	atLoginApp.onSpeech(perm("speech", "undetermined"))
+	atLoginApp.onSpeech(perm("accessibility", "granted"))
+	if !dockVisible || !loginWin.IsVisible() || atLoginApp.view.Page != appui.PermissionsPage {
+		t.Fatalf("at login missing permission onboarding: dock=%v visible=%v page=%d", dockVisible, loginWin.IsVisible(), atLoginApp.view.Page)
+	}
+}
+
+func TestUserEditLearningPerAppFrecencyAndUndoFlow(t *testing.T) {
+	a := &application{
+		directory:   t.TempDir(),
+		permissions: permission.Set{permission.Microphone: permission.Granted},
+		onboarded:   true,
+		config:      settings{Hotkey: "shift+option"},
+	}
+	_ = a.store.Put(vocabulary.Term{Term: "通用默认词", Source: "manual", Weight: 50}, false)
+	_ = a.store.Put(vocabulary.Term{Term: "Supabase", Source: "manual", Weight: 50}, false)
+
+	// Target app reported by SpeechBridge biases session contextual hints.
+	const cursorApp = "com.todesktop.230313mzl4w4u92"
+	a.onSpeech(bridge.Event{Type: "target", AppID: cursorApp, AppName: "Cursor"})
+	a.store.RecordUsage("连接 Supabase 数据库", cursorApp, time.Now())
+
+	a.onSpeech(bridge.Event{Type: "hotkey", Text: "down"})
+	if len(a.terms) < 2 || a.terms[0] != "Supabase" {
+		t.Fatalf("expected Supabase ranked #1 for Cursor session, got %v", a.terms)
+	}
+	a.effects(a.coordinator.Cancel("已取消"))
+
+	// Post-insertion user edit learns proper noun and promotes recurring replacement on 2nd edit.
+	a.onSpeech(bridge.Event{
+		Type:     "user-edit",
+		AppID:    cursorApp,
+		AppName:  "Cursor",
+		Original: "今天我们测试一言的词库。",
+		Text:     "今天我们测试伊言的词库。顺便补一句",
+	})
+	if len(a.view.Snapshot.Learned) != 1 || a.view.Snapshot.Learned[0] != "伊言" {
+		t.Fatalf("expected HUD learned [伊言], got %v", a.view.Snapshot.Learned)
+	}
+	a.onSpeech(bridge.Event{
+		Type:     "user-edit",
+		AppID:    cursorApp,
+		AppName:  "Cursor",
+		Original: "打开施玉宝后台",
+		Text:     "打开私域宝后台",
+	})
+	a.onSpeech(bridge.Event{
+		Type:     "user-edit",
+		AppID:    cursorApp,
+		AppName:  "Cursor",
+		Original: "登录施玉宝看数据",
+		Text:     "登录私域宝看数据",
+	})
+	if a.store.Correct("施玉宝") != "私域宝" {
+		t.Fatalf("expected recurring edit to promote 施玉宝 -> 私域宝, got %+v", a.store.Replacements)
+	}
+
+	// Undo rolls back both vocabulary term and auto-promoted replacement.
+	a.undoLearned()
+	if a.store.Correct("施玉宝") != "施玉宝" {
+		t.Fatalf("expected undoLearned to roll back auto replacement, got %+v", a.store.Replacements)
+	}
+
+	// Local FoundationModels style-summary event updates per-app style profile.
+	a.onSpeech(bridge.Event{
+		Type:  "style-summary",
+		AppID: cursorApp,
+		Text:  "中英文之间不加空格，单句结尾省略句号",
+	})
+	if got := a.learning.ActiveStyleForApp(cursorApp); got != "中英文之间不加空格，单句结尾省略句号" {
+		t.Fatalf("expected consolidated app style, got %q", got)
 	}
 }

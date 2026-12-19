@@ -11,14 +11,22 @@ import (
 	"unicode/utf8"
 )
 
+type AppUsage struct {
+	Commits  float64 `json:"commits"`
+	LastTick uint64  `json:"lastTick"`
+}
+
 type Term struct {
-	Term           string    `json:"term"`
-	NormalizedTerm string    `json:"normalizedTerm"`
-	Source         string    `json:"source"`
-	Weight         int       `json:"weight"`
-	Locked         bool      `json:"locked"`
-	CreatedAt      time.Time `json:"createdAt"`
-	LastUsedAt     time.Time `json:"lastUsedAt"`
+	Term           string              `json:"term"`
+	NormalizedTerm string              `json:"normalizedTerm"`
+	Source         string              `json:"source"`
+	Weight         int                 `json:"weight"`
+	Locked         bool                `json:"locked"`
+	CreatedAt      time.Time           `json:"createdAt"`
+	LastUsedAt     time.Time           `json:"lastUsedAt"`
+	Commits        float64             `json:"commits,omitempty"`
+	LastTick       uint64              `json:"lastTick,omitempty"`
+	Apps           map[string]AppUsage `json:"apps,omitempty"`
 	// Aliases are the replacements of version 0.1 files, read once and
 	// moved into Store.Replacements.
 	Aliases []string `json:"aliases,omitempty"`
@@ -31,6 +39,13 @@ type Store struct {
 	// Ignored are the normalized words the user undid or deleted after they
 	// were learned automatically; they are not learned again.
 	Ignored []string `json:"ignored,omitempty"`
+	// Tick is the Rime-style logical clock incremented once per dictation
+	// session so memory decays with active usage rather than wall-clock weekends.
+	Tick uint64 `json:"tick,omitempty"`
+
+	replIndex map[rune][]Replacement
+	replPtr   *Replacement
+	replLen   int
 }
 
 func Normalize(s string) string            { return strings.ToLower(strings.Join(strings.Fields(s), " ")) }
@@ -55,7 +70,7 @@ func (s *Store) put(t Term, ai bool) error {
 	}
 	t.Aliases = nil
 	switch t.Source {
-	case "manual", "correction", "ai", "imported", "auto":
+	case "manual", "correction", "ai", "imported", "auto", "edit":
 	default:
 		return errors.New("invalid source")
 	}
@@ -65,7 +80,16 @@ func (s *Store) put(t Term, ai bool) error {
 				return errors.New("term is locked")
 			}
 			t.CreatedAt = v.CreatedAt
-			t.LastUsedAt = v.LastUsedAt
+			if t.LastUsedAt.IsZero() {
+				t.LastUsedAt = v.LastUsedAt
+			}
+			if t.Commits == 0 && t.LastTick == 0 {
+				t.Commits = v.Commits
+				t.LastTick = v.LastTick
+			}
+			if t.Apps == nil && len(v.Apps) > 0 {
+				t.Apps = cloneAppUsage(v.Apps)
+			}
 			s.Terms[i] = t
 			return nil
 		}
@@ -84,7 +108,7 @@ func (s *Store) Delete(term string, ai bool) error {
 			if ai && v.Locked {
 				return errors.New("term is locked")
 			}
-			if v.Source == "auto" {
+			if v.Source == "auto" || v.Source == "edit" {
 				// A learned word the user deletes stays unlearned.
 				s.ignore(v.NormalizedTerm)
 			}
@@ -95,11 +119,19 @@ func (s *Store) Delete(term string, ai bool) error {
 	return nil
 }
 func (s *Store) Top(n int) []string {
-	return s.ranked(min(n, 100))
+	return s.TopForApp(n, "")
+}
+
+func (s *Store) TopForApp(n int, appID string) []string {
+	return s.rankedForApp(min(n, 100), appID)
 }
 
 // ranked is shared by the bounded recognition hints and the full correction list.
 func (s *Store) ranked(n int) []string {
+	return s.rankedForApp(n, "")
+}
+
+func (s *Store) rankedForApp(n int, appID string) []string {
 	n = max(0, min(n, len(s.Terms)))
 	if n == 0 {
 		return nil
@@ -112,6 +144,10 @@ func (s *Store) ranked(n int) []string {
 		a, b := &s.Terms[idx[i]], &s.Terms[idx[j]]
 		if a.Locked != b.Locked {
 			return a.Locked
+		}
+		sa, sb := a.Score(s.Tick, appID), b.Score(s.Tick, appID)
+		if sa != sb {
+			return sa > sb
 		}
 		return a.Weight > b.Weight
 	})
@@ -136,9 +172,11 @@ func Load(path string) (Store, error) {
 	if e = json.Unmarshal(b, &s); e != nil {
 		return Store{}, e
 	}
-	validated := Store{}
+	validated := Store{Tick: s.Tick}
 	var migrated []Replacement
 	for _, t := range s.Terms {
+		savedCommits, savedTick, savedApps := sanitizeFrecency(t.Commits, t.LastTick, t.Apps)
+		t.Commits, t.LastTick, t.Apps = 0, 0, nil
 		if e = validated.Put(t, false); e != nil {
 			return Store{}, e
 		}
@@ -151,6 +189,9 @@ func Load(path string) (Store, error) {
 					validated.Terms[i].CreatedAt = t.CreatedAt
 				}
 				validated.Terms[i].LastUsedAt = t.LastUsedAt
+				validated.Terms[i].Commits = savedCommits
+				validated.Terms[i].LastTick = savedTick
+				validated.Terms[i].Apps = savedApps
 			}
 		}
 	}

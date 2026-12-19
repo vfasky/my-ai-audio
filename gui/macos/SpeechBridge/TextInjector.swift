@@ -4,9 +4,19 @@ import BridgeCore
 import Carbon
 
 @MainActor final class TextInjector {
-  private var target: NSRunningApplication?
+  private(set) var target: NSRunningApplication?
   private let marker = NSPasteboard.PasteboardType("yz.sh.mygo-go-voice.session")
-  func capture() { target = NSWorkspace.shared.frontmostApplication }
+  private lazy var pasteScript: NSAppleScript? = {
+    let script = NSAppleScript(
+      source: "tell application \"System Events\" to keystroke \"v\" using command down")
+    script?.compileAndReturnError(nil)
+    return script
+  }()
+  @discardableResult
+  func capture() -> NSRunningApplication? {
+    target = NSWorkspace.shared.frontmostApplication
+    return target
+  }
   func key(_ code: CGKeyCode, flags: CGEventFlags = []) {
     guard !IsSecureEventInputEnabled(), AXIsProcessTrusted() else { return }
     let source = CGEventSource(stateID: .hidSystemState)
@@ -34,8 +44,10 @@ import Carbon
     let count = board.changeCount
     guard !IsSecureEventInputEnabled(), AXIsProcessTrusted() else { return "clipboard only" }
     guard let target, !target.isTerminated else { return "clipboard only; target unavailable" }
+    var switched = false
     if NSWorkspace.shared.frontmostApplication?.processIdentifier != target.processIdentifier {
       guard target.activate(options: []) else { return "clipboard only; target unavailable" }
+      switched = true
     }
     let mask: CGEventFlags = [
       .maskCommand, .maskShift, .maskAlternate, .maskControl, .maskSecondaryFn,
@@ -48,14 +60,16 @@ import Carbon
     guard CGEventSource.flagsState(.combinedSessionState).intersection(mask).isEmpty else {
       return "clipboard only; modifiers held"
     }
-    try await Task.sleep(for: .milliseconds(30))
+    try await Task.sleep(for: .milliseconds(switched ? 30 : 10))
     guard valid(), !IsSecureEventInputEnabled() else { throw BridgeError.stale }
     guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier
     else { return "clipboard only; target changed" }
     var error: NSDictionary?
-    NSAppleScript(
-      source: "tell application \"System Events\" to keystroke \"v\" using command down")?
-      .executeAndReturnError(&error)
+    if let pasteScript {
+      pasteScript.executeAndReturnError(&error)
+    } else {
+      error = [:]
+    }
     if error != nil {
       let source = CGEventSource(stateID: .hidSystemState)
       let flags = CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | 0x8)

@@ -31,6 +31,9 @@ type Event struct {
 	DeviceID          string `json:"deviceId,omitempty"`
 	DeviceName        string `json:"deviceName,omitempty"`
 	PreferredDeviceID string `json:"preferredDeviceId,omitempty"`
+	AppID             string `json:"appId,omitempty"`
+	AppName           string `json:"appName,omitempty"`
+	Original          string `json:"original,omitempty"`
 	PayloadBase64     string `json:"payloadBase64,omitempty"`
 	Text              string `json:"text,omitempty"`
 	Message           string `json:"message,omitempty"`
@@ -54,7 +57,7 @@ func parseAudio(e Event) (Event, error) {
 	if e.Type != "audio" || e.Sequence >= protocol.MaxFrames {
 		return Event{}, protocol.ErrInvalid
 	}
-	if e.DeviceID != "" || e.DeviceName != "" || e.PreferredDeviceID != "" || e.Message != "" || e.Text != "" || e.Permission != "" || e.State != "" {
+	if e.DeviceID != "" || e.DeviceName != "" || e.PreferredDeviceID != "" || e.AppID != "" || e.AppName != "" || e.Original != "" || e.Message != "" || e.Text != "" || e.Permission != "" || e.State != "" {
 		return Event{}, protocol.ErrInvalid
 	}
 	const frame = 166
@@ -79,7 +82,7 @@ func parseMic(e Event) (Event, error) {
 	if e.SessionID == 0 || e.Sequence >= protocol.MaxFrames {
 		return Event{}, protocol.ErrInvalid
 	}
-	if e.DeviceID != "" || e.DeviceName != "" || e.PreferredDeviceID != "" || e.Message != "" || e.Text != "" || e.Permission != "" || e.State != "" {
+	if e.DeviceID != "" || e.DeviceName != "" || e.PreferredDeviceID != "" || e.AppID != "" || e.AppName != "" || e.Original != "" || e.Message != "" || e.Text != "" || e.Permission != "" || e.State != "" {
 		return Event{}, protocol.ErrInvalid
 	}
 	if len(e.PayloadBase64) != base64.StdEncoding.EncodedLen(MicFrame) {
@@ -111,7 +114,7 @@ func Parse(line []byte) (Event, error) {
 	if err != nil {
 		return Event{}, err
 	}
-	if len(e.DeviceID) > 256 || len(e.DeviceName) > 256 || len(e.PreferredDeviceID) > 256 || len(e.Message) > 128 || len(e.Text) > MaxText {
+	if len(e.DeviceID) > 256 || len(e.DeviceName) > 256 || len(e.PreferredDeviceID) > 256 || len(e.AppID) > 256 || len(e.AppName) > 256 || len(e.Original) > MaxText || len(e.Message) > 128 || len(e.Text) > MaxText {
 		return e, protocol.ErrInvalid
 	}
 	if e.Type != "permission" && (e.Permission != "" || e.State != "") {
@@ -140,6 +143,18 @@ func Parse(line []byte) (Event, error) {
 		}
 	case "mic-end", "mic-error":
 		if e.SessionID == 0 {
+			return e, protocol.ErrInvalid
+		}
+	case "target":
+		if e.AppID == "" {
+			return e, protocol.ErrInvalid
+		}
+	case "user-edit":
+		if e.Original == "" || e.Text == "" {
+			return e, protocol.ErrInvalid
+		}
+	case "style-summary":
+		if e.AppID == "" || e.Text == "" {
 			return e, protocol.ErrInvalid
 		}
 	case "connected", "subscribed", "disconnected", "discovered", "error", "diagnostic", "ready", "partial", "final", "cancelled", "refined", "inserted", "model":

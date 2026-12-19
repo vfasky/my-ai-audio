@@ -251,8 +251,12 @@ func (s *Store) Unlearn(words []string) {
 			continue
 		}
 		s.Terms = slices.DeleteFunc(s.Terms, func(t Term) bool {
-			return t.NormalizedTerm == key && t.Source == "auto" && !t.Locked
+			return t.NormalizedTerm == key && (t.Source == "auto" || t.Source == "edit") && !t.Locked
 		})
+		s.Replacements = slices.DeleteFunc(s.Replacements, func(r Replacement) bool {
+			return r.Auto && (Normalize(r.To) == key || Normalize(r.From) == key)
+		})
+		s.replIndex = nil
 		s.ignore(key)
 	}
 }

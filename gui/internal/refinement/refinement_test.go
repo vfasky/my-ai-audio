@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -684,5 +686,60 @@ func TestRefineLaysOutLongText(t *testing.T) {
 	Refine(context.Background(), c, short, Evidence{Text: short}, nil, func(_ context.Context, p string) (string, error) { prompt = p; return short, nil }, false)
 	if strings.Contains(prompt, LayoutRule) {
 		t.Fatal("short text laid out")
+	}
+}
+
+func TestWarmupReusesConnectionAndRespectsCooldown(t *testing.T) {
+	resetWarmup()
+	t.Cleanup(resetWarmup)
+
+	var headCount, postCount, newConns atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			if r.Header.Get("Authorization") != "" {
+				t.Errorf("warmup leaked Authorization header")
+			}
+			headCount.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodPost:
+			postCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"今天下午三点，我们在会议室讨论 Go Voice 和伊智科技的发布计划。"}}]}`))
+		}
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	previous := transport
+	transport = srv.Client().Transport
+	t.Cleanup(func() { transport = previous })
+
+	// Off or local mode should not trigger warmup.
+	Warmup(context.Background(), Config{Engine: "remote", Mode: "off", Endpoint: srv.URL + "/v1", Model: "m"})
+	Warmup(context.Background(), Config{Engine: "local", Mode: "light", Endpoint: srv.URL + "/v1", Model: "m"})
+	if headCount.Load() != 0 {
+		t.Fatalf("unexpected warmup for disabled/local config: %d", headCount.Load())
+	}
+
+	c := Config{Engine: "remote", Mode: "light", Endpoint: srv.URL + "/v1", Model: "m"}
+	Warmup(context.Background(), c)
+	Warmup(context.Background(), c)
+	if headCount.Load() != 1 {
+		t.Fatalf("headCount = %d, want 1", headCount.Load())
+	}
+	if _, err := Test(context.Background(), c, "test-key", nil); err != nil {
+		t.Fatalf("Test: %v", err)
+	}
+	if postCount.Load() != 1 {
+		t.Fatalf("postCount = %d, want 1", postCount.Load())
+	}
+	if newConns.Load() != 1 {
+		t.Fatalf("newConns = %d, want 1 (warm connection should be reused)", newConns.Load())
 	}
 }
