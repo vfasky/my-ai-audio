@@ -24,6 +24,7 @@ import (
 	"github.com/vfasky/my-ai-audio/gui/internal/protocol"
 	"github.com/vfasky/my-ai-audio/gui/internal/refinement"
 	"github.com/vfasky/my-ai-audio/gui/internal/segmentation"
+	"github.com/vfasky/my-ai-audio/gui/internal/shortcut"
 	appui "github.com/vfasky/my-ai-audio/gui/internal/ui"
 	"github.com/vfasky/my-ai-audio/gui/internal/vocabulary"
 	"github.com/vfasky/my-ai-audio/gui/internal/wordlists"
@@ -48,6 +49,9 @@ type settings struct {
 	// Hotkey is the modifier chord held to record with the Mac microphone,
 	// or hotkey.Off.
 	Hotkey string `json:"hotkey"`
+	// HistoryShortcut is the global shortcut that opens the History page,
+	// or shortcut.Off.
+	HistoryShortcut string `json:"history_shortcut,omitempty"`
 	// LearnOff stops adding new words of dictations to the vocabulary.
 	LearnOff bool `json:"learn_off,omitempty"`
 	// EditLearnOff disables the 10-second post-paste Accessibility edit observer.
@@ -140,6 +144,11 @@ type application struct {
 	// was last given.
 	hotkeyLock *filelock.Lock
 	hotkeySent string
+	// historyShortcutRegistered is the accelerator currently registered with
+	// mygo.GlobalShortcut; historyShortcutPaused temporarily releases it while
+	// the user records a new shortcut in settings.
+	historyShortcutRegistered string
+	historyShortcutPaused     bool
 	// aiTerms are the new terms refinement named for session aiTermsID;
 	// aiTermsOK: refinement succeeded and was asked for them, so they, not
 	// the local rule, decide what the session learns.
@@ -221,6 +230,7 @@ func Run(icon, logo, tray []byte) {
 			a.window.Focus()
 		}
 		a.startTray(tray)
+		a.applyHistoryShortcut()
 		// The capsule is drawn without a shadow, and the panel has none either:
 		// macOS would trace one around the transparent window's alpha.
 		a.hud = mygo.NewWindow(mygo.WindowOptions{
@@ -250,6 +260,7 @@ func Run(icon, logo, tray []byte) {
 			}
 		}
 		a.bindEscape(false)
+		a.unbindHistoryShortcut()
 		a.closeXASR()
 		if a.xasrDownloader != nil {
 			a.xasrDownloader.Cancel()
@@ -289,9 +300,13 @@ func (a *application) startTray(icon []byte) {
 // trayMenu is the menu of the menu-bar icon: the latest dictations to
 // copy, settings, the update check, and quit.
 func (a *application) trayMenu() *mygo.Menu {
+	historyItem := &mygo.MenuItem{Label: "历史记录…", Click: func(*mygo.MenuItem, *mygo.Window) { a.showHistory() }}
+	if shortcut.Enabled(a.config.HistoryShortcut) {
+		historyItem.Accelerator = a.config.HistoryShortcut
+	}
 	return mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "最近记录", Submenu: a.recentMenu()},
-		{Label: "历史记录…", Click: func(*mygo.MenuItem, *mygo.Window) { a.showHistory() }},
+		historyItem,
 		mygo.Separator(),
 		{Label: "设置…", Accelerator: "CmdOrCtrl+,", Click: func(*mygo.MenuItem, *mygo.Window) { a.showMain() }},
 		{Label: "检查更新…", Click: func(*mygo.MenuItem, *mygo.Window) { a.checkForUpdates() }},
@@ -371,12 +386,14 @@ func (a *application) showMain() {
 	w.Focus()
 }
 
-// The system's login item, appearance, and Dock tile of go-voice; tests replace them.
+// The system's login item, appearance, global shortcuts, and Dock tile of go-voice; tests replace them.
 var (
-	setOpenAtLogin = func(open bool) error { return mygo.App.SetOpenAtLogin(open) }
-	openAtLogin    = func() bool { return mygo.App.OpenAtLogin() }
-	setThemeSource = func(s mygo.ThemeSource) { mygo.Theme.SetSource(s) }
-	setDockVisible = func(visible bool) {
+	setOpenAtLogin           = func(open bool) error { return mygo.App.SetOpenAtLogin(open) }
+	openAtLogin              = func() bool { return mygo.App.OpenAtLogin() }
+	setThemeSource           = func(s mygo.ThemeSource) { mygo.Theme.SetSource(s) }
+	registerGlobalShortcut   = func(acc string, fn func()) error { return mygo.GlobalShortcut.Register(acc, fn) }
+	unregisterGlobalShortcut = func(acc string) { mygo.GlobalShortcut.Unregister(acc) }
+	setDockVisible           = func(visible bool) {
 		if visible {
 			if mygo.App.ActivationPolicy() != mygo.ActivationPolicyRegular {
 				mygo.App.Dock.Show()
@@ -581,6 +598,7 @@ func (a *application) initialize() {
 	a.config.XASRMirror = xasr.NormalizeMirror(a.config.XASRMirror)
 	a.config.Jev = jev.Normalize(a.config.Jev)
 	a.config.Hotkey = hotkey.Normalize(a.config.Hotkey)
+	a.config.HistoryShortcut = shortcut.Normalize(a.config.HistoryShortcut)
 	a.config.Appearance = appui.NormalizeAppearance(a.config.Appearance)
 	a.initXASR()
 	a.applyAppearance()
@@ -737,20 +755,22 @@ func (a *application) initialize() {
 				a.setStatus("无法打开系统设置")
 			}
 		},
-		ConfigurePacks:   a.configurePacks,
-		DeleteHistory:    a.deleteHistory,
-		ClearHistory:     a.clearHistory,
-		CorrectHistory:   a.correctHistory,
-		DismissStatus:    func() { a.clearStatus(); a.mark(paintView); a.flush() },
-		SetHotkey:        a.setHotkey,
-		ExportVocabulary: a.exportVocabulary,
-		ConfigureASR:     a.configureASR,
-		TestASR:          a.testASR,
-		DeleteASRKey:     a.deleteASRKey,
-		CheckKey:         a.checkKey,
-		ConfigureJev:     a.configureJev,
-		TestJev:          a.testJev,
-		DeleteJevKey:     a.deleteJevKey,
+		ConfigurePacks:              a.configurePacks,
+		DeleteHistory:               a.deleteHistory,
+		ClearHistory:                a.clearHistory,
+		CorrectHistory:              a.correctHistory,
+		DismissStatus:               func() { a.clearStatus(); a.mark(paintView); a.flush() },
+		SetHotkey:                   a.setHotkey,
+		SetHistoryShortcut:          a.setHistoryShortcut,
+		SetHistoryShortcutRecording: a.setHistoryShortcutRecording,
+		ExportVocabulary:            a.exportVocabulary,
+		ConfigureASR:                a.configureASR,
+		TestASR:                     a.testASR,
+		DeleteASRKey:                a.deleteASRKey,
+		CheckKey:                    a.checkKey,
+		ConfigureJev:                a.configureJev,
+		TestJev:                     a.testJev,
+		DeleteJevKey:                a.deleteJevKey,
 		Configure: func(c refinement.Config, key string) {
 			a.config.Refinement = c
 			saved := a.writeSettings()
@@ -981,6 +1001,7 @@ func (a *application) syncSession() {
 	s.ASR = a.config.ASR
 	s.Jev = a.config.Jev
 	s.Hotkey = a.config.Hotkey
+	s.HistoryShortcut = a.config.HistoryShortcut
 	s.Appearance = a.config.Appearance
 	s.Learn = !a.config.LearnOff
 	s.EditLearn = !a.config.EditLearnOff
@@ -1090,6 +1111,7 @@ func (a *application) syncHUD() {
 		a.hideHUD()
 	case a.hudShown:
 		a.bindEscape(false)
+		a.unbindHistoryShortcut()
 		if a.hudUntil.IsZero() {
 			a.lingerHUD(hudLinger)
 		} else if time.Now().After(a.hudUntil) {
@@ -2247,6 +2269,76 @@ func (a *application) setHotkey(id string) {
 		a.queryPermissions()
 	}
 	a.refresh()
+}
+
+// applyHistoryShortcut keeps mygo.GlobalShortcut aligned with the configured
+// shortcut for opening the History page, pausing it while the user records a
+// new combination.
+func (a *application) applyHistoryShortcut() {
+	want := ""
+	if !a.historyShortcutPaused {
+		if norm := shortcut.Normalize(a.config.HistoryShortcut); shortcut.Enabled(norm) {
+			want = norm
+		}
+	}
+	if want == a.historyShortcutRegistered {
+		if want == "" && a.view.Snapshot.HistoryShortcutError != "" {
+			a.view.Snapshot.HistoryShortcutError = ""
+			a.mark(paintView)
+		}
+		return
+	}
+	a.unbindHistoryShortcut()
+	errMsg := ""
+	if want != "" {
+		if err := registerGlobalShortcut(want, func() {
+			if a.window != nil {
+				a.post(a.onHistoryShortcut)
+				return
+			}
+			a.onHistoryShortcut()
+		}); err != nil {
+			errMsg = fmt.Sprintf("快捷键 %s 注册失败，可能已被其他应用占用，请更换组合。", shortcut.Label(want))
+		} else {
+			a.historyShortcutRegistered = want
+		}
+	}
+	if a.view.Snapshot.HistoryShortcutError != errMsg {
+		a.view.Snapshot.HistoryShortcutError = errMsg
+		a.mark(paintView)
+	}
+}
+
+func (a *application) onHistoryShortcut() {
+	if a.quitting {
+		return
+	}
+	a.showHistory()
+}
+
+func (a *application) unbindHistoryShortcut() {
+	if a.historyShortcutRegistered != "" {
+		unregisterGlobalShortcut(a.historyShortcutRegistered)
+		a.historyShortcutRegistered = ""
+	}
+}
+
+func (a *application) setHistoryShortcut(id string) {
+	a.config.HistoryShortcut = shortcut.Normalize(id)
+	a.historyShortcutPaused = false
+	a.saveSettings()
+	a.applyHistoryShortcut()
+	a.updateTray()
+	a.refresh()
+}
+
+func (a *application) setHistoryShortcutRecording(recording bool) {
+	if a.historyShortcutPaused == recording {
+		return
+	}
+	a.historyShortcutPaused = recording
+	a.applyHistoryShortcut()
+	a.flush()
 }
 
 // applyASR gives an online engine time to connect, a little longer than its

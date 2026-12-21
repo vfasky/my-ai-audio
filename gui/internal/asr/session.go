@@ -150,6 +150,9 @@ func (s *Session) recognize() (string, error) {
 	if c.Engine == EngineDoubao {
 		return s.recognizeDoubao(key, timer)
 	}
+	if c.Engine == EngineOpenAI && c.Stream {
+		return s.recognizeOpenAIStream(key, timer)
+	}
 	if !c.Streaming() {
 		timer.Stop()
 		return s.recognizeWhole(key)

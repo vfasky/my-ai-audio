@@ -21,6 +21,7 @@ import (
 	"github.com/vfasky/my-ai-audio/gui/internal/platform/bridge"
 	"github.com/vfasky/my-ai-audio/gui/internal/protocol"
 	"github.com/vfasky/my-ai-audio/gui/internal/refinement"
+	"github.com/vfasky/my-ai-audio/gui/internal/shortcut"
 	appui "github.com/vfasky/my-ai-audio/gui/internal/ui"
 	"github.com/vfasky/my-ai-audio/gui/internal/vocabulary"
 	"github.com/vfasky/my-ai-audio/gui/internal/xasr"
@@ -996,5 +997,93 @@ func TestUserEditLearningPerAppFrecencyAndUndoFlow(t *testing.T) {
 	})
 	if got := a.learning.ActiveStyleForApp(cursorApp); got != "中英文之间不加空格，单句结尾省略句号" {
 		t.Fatalf("expected consolidated app style, got %q", got)
+	}
+}
+
+func TestHistoryShortcutRegistersTriggersPausesAndHandlesErrors(t *testing.T) {
+	restoreReg, restoreUnreg := registerGlobalShortcut, unregisterGlobalShortcut
+	restoreDock, restoreLogin := setDockVisible, openAtLogin
+	defer func() {
+		registerGlobalShortcut = restoreReg
+		unregisterGlobalShortcut = restoreUnreg
+		setDockVisible = restoreDock
+		openAtLogin = restoreLogin
+	}()
+	setDockVisible = func(bool) {}
+	openAtLogin = func() bool { return false }
+
+	var (
+		registered = map[string]func(){}
+		unregLog   []string
+		failFor    string
+	)
+	registerGlobalShortcut = func(acc string, fn func()) error {
+		if acc == failFor {
+			return errors.New("already in use")
+		}
+		registered[acc] = fn
+		return nil
+	}
+	unregisterGlobalShortcut = func(acc string) {
+		delete(registered, acc)
+		unregLog = append(unregLog, acc)
+	}
+
+	win := &fakeMainWindow{}
+	a := &application{
+		directory:   t.TempDir(),
+		testWindow:  win,
+		permissions: permission.Set{permission.Bluetooth: permission.Granted, permission.Speech: permission.Granted, permission.Accessibility: permission.Granted},
+		onboarded:   true,
+		config:      settings{HistoryShortcut: shortcut.Default},
+	}
+
+	// Applying default registers Ctrl+Alt+H and triggering it opens the History page.
+	a.applyHistoryShortcut()
+	cb, ok := registered[shortcut.Default]
+	if !ok || a.historyShortcutRegistered != shortcut.Default {
+		t.Fatalf("default not registered: %+v", registered)
+	}
+	a.view.Page = appui.VoicePage
+	cb()
+	if a.view.Page != appui.HistoryPage || !win.IsVisible() || !win.focused {
+		t.Fatalf("shortcut trigger did not open history: page=%d visible=%v focused=%v", a.view.Page, win.IsVisible(), win.focused)
+	}
+
+	// Recording pauses registration and resumes once recording ends.
+	a.setHistoryShortcutRecording(true)
+	if len(registered) != 0 || a.historyShortcutRegistered != "" {
+		t.Fatalf("shortcut stayed registered while recording: %+v", registered)
+	}
+	a.setHistoryShortcutRecording(false)
+	if _, ok := registered[shortcut.Default]; !ok {
+		t.Fatalf("shortcut did not resume after recording: %+v", registered)
+	}
+
+	// Updating to a custom shortcut unregisters the old one, persists, and registers the new one.
+	a.setHistoryShortcut("Super+Shift+R")
+	if _, ok := registered["Super+Shift+R"]; !ok || a.config.HistoryShortcut != "Super+Shift+R" {
+		t.Fatalf("custom shortcut not active: cfg=%q reg=%+v", a.config.HistoryShortcut, registered)
+	}
+	if a.view.Snapshot.HistoryShortcut != "Super+Shift+R" {
+		t.Fatalf("snapshot not synced: %q", a.view.Snapshot.HistoryShortcut)
+	}
+	raw, err := os.ReadFile(filepath.Join(a.directory, "settings.json"))
+	if err != nil || !strings.Contains(string(raw), `"history_shortcut":"Super+Shift+R"`) {
+		t.Fatalf("settings not persisted: err=%v body=%s", err, raw)
+	}
+
+	// Registration error sets a Chinese message and clears when turned off.
+	failFor = "Ctrl+Shift+H"
+	a.setHistoryShortcut("Ctrl+Shift+H")
+	if a.historyShortcutRegistered != "" || !strings.Contains(a.view.Snapshot.HistoryShortcutError, "⌃ + ⇧ + H") {
+		t.Fatalf("expected registration error, got %q", a.view.Snapshot.HistoryShortcutError)
+	}
+	a.setHistoryShortcut(shortcut.Off)
+	if len(registered) != 0 || a.view.Snapshot.HistoryShortcutError != "" {
+		t.Fatalf("turning off did not clear shortcut/error: reg=%+v err=%q", registered, a.view.Snapshot.HistoryShortcutError)
+	}
+	if len(unregLog) == 0 {
+		t.Fatal("expected unregister calls")
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/vfasky/my-ai-audio/gui/internal/hotkey"
 	"github.com/vfasky/my-ai-audio/gui/internal/permission"
+	"github.com/vfasky/my-ai-audio/gui/internal/shortcut"
 )
 
 var appearanceChoices = []struct {
@@ -31,6 +32,7 @@ func (v *View) general(c *ui.Context) {
 	pal := palOf(c)
 	s := v.Snapshot
 	v.hotkey(c)
+	v.historyShortcut(c)
 	group(c, "startup-appearance", "启动与外观", nil, func() {
 		row(c, "open-at-login", func() {
 			pastelBadge(c, iconPower, pal.badgeMint, pal.badgeMintFg)
@@ -208,4 +210,163 @@ func modChip(c *ui.Context, key, symbol string, on bool) bool {
 	}
 	b.Children(func() { ui.Text(c, symbol).FontSize(14).FontWeight(500).SingleLine() })
 	return b.Clicked()
+}
+
+// historyCustomSegment is the segment that opens the custom shortcut recorder.
+var historyCustomSegment = len(shortcut.Choices)
+
+// historyShortcut chooses the global keyboard shortcut that opens the History
+// page from any app: a preset, a recorded custom shortcut, or off.
+func (v *View) historyShortcut(c *ui.Context) {
+	s := v.Snapshot
+	current := shortcut.Normalize(s.HistoryShortcut)
+	labels := make([]string, 0, len(shortcut.Choices)+2)
+	accessLabels := make([]string, 0, len(shortcut.Choices)+2)
+	for _, ch := range shortcut.Choices {
+		labels = append(labels, ch.Label)
+		accessLabels = append(accessLabels, ch.Label)
+	}
+	labels = append(labels, "自定义", "关闭")
+	accessLabels = append(accessLabels, "自定义打开记录快捷键", "关闭打开记录快捷键")
+
+	if shortcut.IsCustom(current) && !v.historyShortcutCustom {
+		v.historyShortcutCustom = true
+	}
+	i := len(labels) - 1
+	switch {
+	case v.historyShortcutCustom || shortcut.IsCustom(current):
+		i = historyCustomSegment
+	case current == shortcut.Off:
+	default:
+		for j, ch := range shortcut.Choices {
+			if ch.ID == current {
+				i = j
+			}
+		}
+	}
+	custom := i == historyCustomSegment
+	if !custom {
+		v.historyShortcutCustom = false
+		v.setHistoryShortcutRecording(false)
+		v.historyShortcutInvalid = ""
+	}
+
+	pal := palOf(c)
+	group(c, "history-shortcut", "快捷打开", nil, func() {
+		row(c, "history-shortcut-row", func() {
+			pastelBadge(c, iconBarChart, pal.badgeBlue, pal.badgeBlueFg)
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, "快速打开记录").FontSize(14).FontWeight(550).SingleLine()
+				ui.Text(c, "在任意应用中按下快捷键，立即打开记录页").FontSize(12).TextColor(pal.muted).SingleLine()
+			})
+			if segmentedLabeled(c, "history-shortcut-seg", &i, labels, accessLabels) {
+				v.chooseHistoryShortcut(i, current)
+			}
+		})
+		if custom {
+			row(c, "history-shortcut-custom", func() {
+				label(c, "快捷键")
+				if v.historyShortcutRecording {
+					capture := ui.Row(c.Key("history-shortcut-capture")).Height(32).PaddingX(14).Radius(16).
+						Background(pal.blueSoft).Border(1.5, pal.blue).Center().Focusable().AutoFocus().
+						Label("录入打开记录快捷键").
+						HandleInput(func(ev ui.InputEvent) bool {
+							if ev.Kind == ui.InputText {
+								return true
+							}
+							if ev.Kind != ui.InputKeyDown || ev.Repeat {
+								return false
+							}
+							if ev.Key == ui.KeyEscape || ev.PhysicalKey == ui.KeyEscape {
+								v.cancelHistoryShortcutRecording(current)
+								return true
+							}
+							k := ev.Key
+							if k == ui.KeyUnknown {
+								k = ev.PhysicalKey
+							}
+							if k == ui.KeyUnknown {
+								return true
+							}
+							id, ok := shortcut.FromUI(ev.Mods, k)
+							if !ok {
+								v.historyShortcutInvalid = "请搭配 ⌘、⌃ 或 ⌥ 修饰键，并避免系统保留快捷键。"
+								return true
+							}
+							v.historyShortcutInvalid = ""
+							v.historyShortcutCustom = !shortcut.IsPreset(id)
+							v.setHistoryShortcutRecording(false)
+							if v.Actions.SetHistoryShortcut != nil {
+								v.Actions.SetHistoryShortcut(id)
+							}
+							return true
+						})
+					capture.Children(func() {
+						ui.Text(c, "请按下新的快捷键…（按 Esc 取消）").FontSize(12.5).FontWeight(550).TextColor(pal.blue).SingleLine()
+					})
+					ui.Box(c).Grow(1)
+					if smallPill(c, "history-shortcut-cancel", "取消", pillGhost, nil, false) {
+						v.cancelHistoryShortcutRecording(current)
+					}
+				} else {
+					keyLabel := shortcut.Label(current)
+					chip := ui.ButtonBase(c.Key("history-shortcut-current")).Height(30).PaddingX(14).Radius(15).
+						Shrink(0).Center().Label("当前快捷键 " + keyLabel)
+					chip.Background(pick(chip.Hovered(), pal.pillHover, pal.pill)).Border(1, pal.pillBorder).TextColor(pal.text)
+					chip.Children(func() {
+						ui.Text(c, keyLabel).FontSize(12.5).FontWeight(600).SingleLine()
+					})
+					ui.Box(c).Grow(1)
+					if chip.Clicked() || smallPill(c, "history-shortcut-record", "重新录制", pillSecondary, nil, false) {
+						v.historyShortcutInvalid = ""
+						v.setHistoryShortcutRecording(true)
+					}
+				}
+			})
+		}
+	})
+	if v.historyShortcutInvalid != "" {
+		notice(c, "history-shortcut-invalid", v.historyShortcutInvalid, true)
+	} else if shortcut.Enabled(current) && s.HistoryShortcutError != "" {
+		notice(c, "history-shortcut-error", s.HistoryShortcutError, true)
+	}
+}
+
+func (v *View) setHistoryShortcutRecording(recording bool) {
+	if v.historyShortcutRecording == recording {
+		return
+	}
+	v.historyShortcutRecording = recording
+	if v.Actions.SetHistoryShortcutRecording != nil {
+		v.Actions.SetHistoryShortcutRecording(recording)
+	}
+}
+
+func (v *View) cancelHistoryShortcutRecording(current string) {
+	v.setHistoryShortcutRecording(false)
+	v.historyShortcutInvalid = ""
+	if current == shortcut.Off {
+		v.historyShortcutCustom = false
+	}
+}
+
+func (v *View) chooseHistoryShortcut(i int, current string) {
+	v.historyShortcutInvalid = ""
+	switch {
+	case i < len(shortcut.Choices):
+		v.historyShortcutCustom = false
+		v.setHistoryShortcutRecording(false)
+		if v.Actions.SetHistoryShortcut != nil {
+			v.Actions.SetHistoryShortcut(shortcut.Choices[i].ID)
+		}
+	case i == historyCustomSegment:
+		v.historyShortcutCustom = true
+		v.setHistoryShortcutRecording(true)
+	default:
+		v.historyShortcutCustom = false
+		v.setHistoryShortcutRecording(false)
+		if v.Actions.SetHistoryShortcut != nil {
+			v.Actions.SetHistoryShortcut(shortcut.Off)
+		}
+	}
 }

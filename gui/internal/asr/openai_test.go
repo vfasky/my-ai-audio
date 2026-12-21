@@ -3,7 +3,9 @@ package asr
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -182,8 +184,23 @@ func TestOpenAIConfigValidation(t *testing.T) {
 	if KeyAccount(valid) != "asr:openai:https://nvssh.catke.com/v1" {
 		t.Fatalf("account = %q", KeyAccount(valid))
 	}
-	if ChoiceOf(valid).Config != valid {
+	if ChoiceOf(valid).Config != valid || ChoiceOf(valid).Label != "OpenAI 兼容接口（非流式）" {
 		t.Fatalf("choice = %+v", ChoiceOf(valid))
+	}
+
+	streamCfg := Normalize(Config{Engine: EngineOpenAI, Endpoint: " https://nvssh.catke.com/v1/ ", Model: " qwen3-asr-1.7b ", Stream: true})
+	if !streamCfg.Online() || !streamCfg.Streaming() || streamCfg.MaxDuration() != 0 || KeyAccount(streamCfg) != KeyAccount(valid) {
+		t.Fatalf("stream props: online=%v streaming=%v max=%v account=%q", streamCfg.Online(), streamCfg.Streaming(), streamCfg.MaxDuration(), KeyAccount(streamCfg))
+	}
+	if err := streamCfg.Validate(); err != nil {
+		t.Fatalf("streamCfg.Validate() = %v", err)
+	}
+	if ChoiceOf(streamCfg).Config != streamCfg || ChoiceOf(streamCfg).Label != "OpenAI 兼容接口（流式）" {
+		t.Fatalf("stream choice = %+v", ChoiceOf(streamCfg))
+	}
+	// Non-OpenAI engines must clear Stream on Normalize.
+	if Normalize(Config{Engine: EngineLocal, Stream: true}).Stream {
+		t.Fatal("non-OpenAI config kept Stream=true")
 	}
 
 	for _, bad := range []string{
@@ -284,4 +301,184 @@ func TestWarmupReusesConnectionAndRespectsCooldown(t *testing.T) {
 	if newConns.Load() != 1 {
 		t.Fatalf("newConns = %d, want 1 (warm connection should be reused)", newConns.Load())
 	}
+}
+
+func TestOpenAIRealtimeURLResolution(t *testing.T) {
+	cases := [][3]string{
+		{"https://nvssh.catke.com", "qwen3-asr-1.7b", "wss://nvssh.catke.com/v1/realtime?model=qwen3-asr-1.7b"},
+		{"https://nvssh.catke.com/", "qwen3-asr-1.7b", "wss://nvssh.catke.com/v1/realtime?model=qwen3-asr-1.7b"},
+		{"https://nvssh.catke.com/v1", "qwen3-asr-1.7b", "wss://nvssh.catke.com/v1/realtime?model=qwen3-asr-1.7b"},
+		{"https://nvssh.catke.com/v1/", "qwen3-asr-1.7b", "wss://nvssh.catke.com/v1/realtime?model=qwen3-asr-1.7b"},
+		{"https://nvssh.catke.com/v1/audio/transcriptions", "qwen3-asr-1.7b", "wss://nvssh.catke.com/v1/realtime?model=qwen3-asr-1.7b"},
+		{"https://nvssh.catke.com/v1/realtime", "qwen3-asr-1.7b", "wss://nvssh.catke.com/v1/realtime?model=qwen3-asr-1.7b"},
+		{"https://example.com/proxy/v1", "m1", "wss://example.com/proxy/v1/realtime?model=m1"},
+	}
+	for _, tc := range cases {
+		if got := openAIRealtimeURL(tc[0], tc[1]); got != tc[2] {
+			t.Errorf("openAIRealtimeURL(%q, %q) = %q, want %q", tc[0], tc[1], got, tc[2])
+		}
+	}
+}
+
+func serveOpenAIStream(t *testing.T, peer func(*conn, *http.Request)) Config {
+	t.Helper()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":"invalid_api_key"}}`))
+			return
+		}
+		nc, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer nc.Close()
+		fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept(r.Header.Get("Sec-WebSocket-Key")))
+		_ = rw.Flush()
+		peer(&conn{rw: nc, r: rw.Reader}, r)
+	}))
+	t.Cleanup(srv.Close)
+	old := transport
+	transport = srv.Client().Transport
+	t.Cleanup(func() { transport = old })
+	return Config{Engine: EngineOpenAI, Model: "qwen3-asr-1.7b", Endpoint: srv.URL + "/v1", Stream: true}
+}
+
+func TestOpenAIStreamTranscribe(t *testing.T) {
+	var gotPath, gotModel, gotPrompt string
+	var gotPCM []byte
+	c := serveOpenAIStream(t, func(ws *conn, r *http.Request) {
+		gotPath = r.URL.Path
+		gotModel = r.URL.Query().Get("model")
+		_ = writeFrame(ws.rw, opText, []byte(`{"type":"session.created","session":{"model":"qwen3-asr-1.7b"}}`), false)
+		op, b, err := ws.ReadMessage()
+		if err != nil || op != opText {
+			t.Errorf("read session.update: op=%d err=%v", op, err)
+			return
+		}
+		var upd struct {
+			Type    string `json:"type"`
+			Session struct {
+				InputAudioTranscription struct {
+					Model  string `json:"model"`
+					Prompt string `json:"prompt"`
+				} `json:"input_audio_transcription"`
+			} `json:"session"`
+		}
+		if json.Unmarshal(b, &upd) != nil || upd.Type != "session.update" {
+			t.Errorf("unexpected update: %s", b)
+			return
+		}
+		gotPrompt = upd.Session.InputAudioTranscription.Prompt
+		_ = writeFrame(ws.rw, opText, []byte(`{"type":"session.updated"}`), false)
+
+		for {
+			op, payload, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			if op == opBinary {
+				gotPCM = append(gotPCM, payload...)
+				if len(gotPCM) == chunk*2 {
+					_ = writeFrame(ws.rw, opText, []byte(`{"type":"transcription.partial","text":"Hello","stash":"world"}`), false)
+				}
+				continue
+			}
+			var ev struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(payload, &ev) == nil && ev.Type == "input_audio_buffer.commit" {
+				_ = writeFrame(ws.rw, opText, []byte(`{"type":"transcription.completed","text":"<|zh|> Hello world 你好"}`), false)
+				return
+			}
+		}
+	})
+
+	pcm := bytes.Repeat([]byte{0x12, 0x34}, chunk) // 2 * chunk bytes
+	var got []Event
+	ready := make(chan struct{}, 1)
+	done := make(chan struct{}, 1)
+	s := Start(context.Background(), Options{
+		Config:   c,
+		Hotwords: []string{"Qwen3-ASR", "Jetson"},
+		Key:      func(context.Context) (string, error) { return "test-key", nil },
+		OnEvent: func(e Event) {
+			got = append(got, e)
+			if e.Type == "ready" {
+				ready <- struct{}{}
+			}
+			if e.Type == "final" || e.Type == "error" {
+				done <- struct{}{}
+			}
+		},
+	})
+	defer s.Close()
+	<-ready
+	s.PCM(pcm)
+	s.Finish()
+	<-done
+
+	if len(got) != 3 || got[0].Type != "ready" || got[1].Type != "partial" || got[1].Text != "Hello world" || got[2].Type != "final" || got[2].Text != "Hello world 你好" {
+		t.Fatalf("events = %+v", got)
+	}
+	if gotPath != "/v1/realtime" || gotModel != "qwen3-asr-1.7b" || gotPrompt != "Qwen3-ASR, Jetson" || !bytes.Equal(gotPCM, pcm) {
+		t.Fatalf("wire: path=%q model=%q prompt=%q pcm=%d", gotPath, gotModel, gotPrompt, len(gotPCM))
+	}
+}
+
+func TestOpenAIStreamErrorsAndTestCall(t *testing.T) {
+	t.Run("unauthorized", func(t *testing.T) {
+		c := serveOpenAIStream(t, func(*conn, *http.Request) {})
+		_, err := Test(context.Background(), c, "bad-key")
+		var status *StatusError
+		if !errors.As(err, &status) || status.Code != http.StatusUnauthorized {
+			t.Fatalf("err = %v", err)
+		}
+	})
+
+	t.Run("server error event", func(t *testing.T) {
+		c := serveOpenAIStream(t, func(ws *conn, _ *http.Request) {
+			_ = writeFrame(ws.rw, opText, []byte(`{"type":"session.created"}`), false)
+			_, _, _ = ws.ReadMessage()
+			_ = writeFrame(ws.rw, opText, []byte(`{"type":"session.updated"}`), false)
+			for {
+				op, _, err := ws.ReadMessage()
+				if err != nil {
+					return
+				}
+				if op == opText {
+					_ = writeFrame(ws.rw, opText, []byte(`{"type":"error","error":{"code":"404","message":"model not found"}}`), false)
+					return
+				}
+			}
+		})
+		_, err := Test(context.Background(), c, "test-key")
+		var taskErr *TaskError
+		if !errors.As(err, &taskErr) || taskErr.Code != "404" {
+			t.Fatalf("err = %v", err)
+		}
+	})
+
+	t.Run("test success", func(t *testing.T) {
+		c := serveOpenAIStream(t, func(ws *conn, _ *http.Request) {
+			_ = writeFrame(ws.rw, opText, []byte(`{"type":"session.created"}`), false)
+			_, _, _ = ws.ReadMessage()
+			_ = writeFrame(ws.rw, opText, []byte(`{"type":"session.updated"}`), false)
+			for {
+				op, _, err := ws.ReadMessage()
+				if err != nil {
+					return
+				}
+				if op == opText {
+					_ = writeFrame(ws.rw, opText, []byte(`{"type":"transcription.completed","text":""}`), false)
+					return
+				}
+			}
+		})
+		res, err := Test(context.Background(), c, "test-key")
+		if err != nil || res.Elapsed <= 0 {
+			t.Fatalf("res=%+v err=%v", res, err)
+		}
+	})
 }

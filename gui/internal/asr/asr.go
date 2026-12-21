@@ -91,6 +91,7 @@ type Config struct {
 	Engine   string `json:"engine,omitempty"`
 	Model    string `json:"model,omitempty"`
 	Endpoint string `json:"endpoint,omitempty"`
+	Stream   bool   `json:"stream,omitempty"`
 }
 
 // Online reports whether c sends audio to an online engine.
@@ -112,7 +113,7 @@ func (c Config) UsesAppleSpeech() bool {
 // Streaming reports whether c recognizes the audio while it arrives; the
 // other online models recognize the whole recording once it ends.
 func (c Config) Streaming() bool {
-	return c.Engine == EngineOmni || c.Engine == EngineDoubao || (c.Engine == EngineAlipay && c.Model != modelFlash)
+	return c.Engine == EngineOmni || c.Engine == EngineDoubao || (c.Engine == EngineAlipay && c.Model != modelFlash) || (c.Engine == EngineOpenAI && c.Stream)
 }
 
 // MaxHotwords bounds the personal vocabulary terms sent to an online recognizer
@@ -170,7 +171,7 @@ var Choices = []Choice{
 	{"aliyun-omni", "阿里云百炼 · Omni Realtime（WebSocket）", Config{Engine: EngineOmni, Model: defaultOmniModel}},
 	{"doubao/" + doubaoSeedDuration, "豆包 · 流式语音识别 2.0（小时版）", Config{Engine: EngineDoubao, Model: doubaoSeedDuration}},
 	{"doubao/" + doubaoSeedConcurrent, "豆包 · 流式语音识别 2.0（并发版）", Config{Engine: EngineDoubao, Model: doubaoSeedConcurrent}},
-	{"openai", "OpenAI 兼容接口（非流式）", Config{Engine: EngineOpenAI}},
+	{"openai", "OpenAI 兼容接口", Config{Engine: EngineOpenAI}},
 	{"x-asr/" + XASRModel960, "X-ASR 本地离线 · 960ms（均衡推荐）", Config{Engine: EngineXASR, Model: XASRModel960}},
 	{"x-asr/" + XASRModel480, "X-ASR 本地离线 · 480ms（低延迟）", Config{Engine: EngineXASR, Model: XASRModel480}},
 }
@@ -178,6 +179,9 @@ var Choices = []Choice{
 // Normalize fills Omni/X-ASR defaults and maps unknown preset engines/models to
 // local. Custom Omni/OpenAI endpoints and model names are checked by Validate.
 func Normalize(c Config) Config {
+	if c.Engine != EngineOpenAI {
+		c.Stream = false
+	}
 	if c.Engine == EngineXASR && strings.TrimSpace(c.Model) == "" {
 		c.Model = DefaultXASRModel
 	}
@@ -207,6 +211,13 @@ func ChoiceOf(c Config) Choice {
 	for _, ch := range Choices {
 		if ch.Config == c || (c.Engine == EngineOmni && ch.Config.Engine == EngineOmni) || (c.Engine == EngineOpenAI && ch.Config.Engine == EngineOpenAI) {
 			ch.Config = c
+			if c.Engine == EngineOpenAI {
+				if c.Stream {
+					ch.Label = "OpenAI 兼容接口（流式）"
+				} else {
+					ch.Label = "OpenAI 兼容接口（非流式）"
+				}
+			}
 			return ch
 		}
 	}

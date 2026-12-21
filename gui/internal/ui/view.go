@@ -18,6 +18,7 @@ import (
 	"github.com/vfasky/my-ai-audio/gui/internal/permission"
 	"github.com/vfasky/my-ai-audio/gui/internal/protocol"
 	"github.com/vfasky/my-ai-audio/gui/internal/refinement"
+	"github.com/vfasky/my-ai-audio/gui/internal/shortcut"
 	"github.com/vfasky/my-ai-audio/gui/internal/vocabulary"
 	"github.com/vfasky/my-ai-audio/gui/internal/wordlists"
 	"github.com/vfasky/my-ai-audio/gui/internal/xasr"
@@ -88,6 +89,11 @@ type Snapshot struct {
 	// HotkeyBusy: another copy of go-voice (debug or release) owns it.
 	Hotkey     string
 	HotkeyBusy bool
+	// HistoryShortcut is the saved global shortcut that opens the History page,
+	// or shortcut.Off. HistoryShortcutError holds a registration error if macOS
+	// could not bind the shortcut.
+	HistoryShortcut      string
+	HistoryShortcutError string
 	// Appearance is "system", "light", or "dark".
 	Appearance string
 	// Learn: new words of dictations join the vocabulary. Learned are the
@@ -186,6 +192,12 @@ type Actions struct {
 	// SetHotkey saves the chord held to record with the Mac microphone, or
 	// hotkey.Off.
 	SetHotkey func(string)
+	// SetHistoryShortcut saves the global shortcut that opens the History page,
+	// or shortcut.Off.
+	SetHistoryShortcut func(string)
+	// SetHistoryShortcutRecording pauses the global history shortcut while the
+	// user is recording a custom combination in the settings view.
+	SetHistoryShortcutRecording func(bool)
 	// SetAppearance saves the appearance preference ("system", "light", or "dark").
 	SetAppearance func(string)
 	// DeleteHistory removes one dictation from the history; ClearHistory
@@ -259,6 +271,12 @@ type View struct {
 	// modifiers picked in it.
 	hotkeyCustom bool
 	hotkeyDraft  hotkey.Mods
+	// historyShortcutCustom opens the custom shortcut recorder row;
+	// historyShortcutRecording captures the next key combination pressed;
+	// historyShortcutInvalid holds a validation hint for a rejected press.
+	historyShortcutCustom    bool
+	historyShortcutRecording bool
+	historyShortcutInvalid   string
 	// slide scrolls the words of the dictation capsule.
 	slide slide
 	// The history page: filter, search query, expanded entry, last copied,
@@ -344,6 +362,10 @@ func (v *View) Draw(c *ui.Context) {
 		v.Packs = v.Snapshot.Packs
 		v.Jev = v.Snapshot.Jev
 		v.Loaded = true
+	}
+	if v.historyShortcutRecording && (v.Page != SettingsPage || v.settingsTab != settingsGeneralTab) {
+		v.setHistoryShortcutRecording(false)
+		v.historyShortcutInvalid = ""
 	}
 	dark := resolveDark(v.Snapshot.Appearance, c.Theme().Dark)
 	c.SetTheme(themeFor(dark))
@@ -632,6 +654,9 @@ func (v *View) floatingDock(c *ui.Context) {
 			active := v.Page == item.page || (item.page == SettingsPage && v.Page == PermissionsPage)
 			b := ui.ButtonBase(c.Key("dock-" + item.id)).Height(46).PaddingX(18).Gap(8).Radius(23).
 				Shrink(0).Justify(ui.Center).Label(item.title)
+			if item.page == HistoryPage && shortcut.Enabled(s.HistoryShortcut) {
+				b.Tooltip("记录（" + shortcut.Label(s.HistoryShortcut) + "）")
+			}
 			fg := pal.subtle
 			switch {
 			case active:
@@ -1693,8 +1718,19 @@ func (v *View) omniFields(c *ui.Context) {
 }
 
 // openAIFields is the form of an OpenAI-compatible transcription service:
-// an HTTPS base or full transcription URL and the model name.
+// transport mode (HTTP non-streaming or WebSocket streaming), an HTTPS base or
+// full transcription URL, and the model name.
 func (v *View) openAIFields(c *ui.Context) {
+	mode := 0
+	if v.ASR.Stream {
+		mode = 1
+	}
+	row(c, "asr-openai-mode", func() {
+		label(c, "传输模式")
+		if segmented(c, "asr-openai-mode-seg", &mode, []string{"非流式（HTTP）", "流式（WebSocket）"}) {
+			v.ASR.Stream = mode == 1
+		}
+	})
 	field(c, "端点", func() {
 		ui.TextInput(c, &v.ASR.Endpoint).Placeholder("https://provider.example/v1").Grow(1).Label("识别端点")
 	})
@@ -1745,11 +1781,19 @@ func field(c *ui.Context, name string, input func()) {
 
 // segmented is a high-contrast capsule segmented control.
 func segmented(c *ui.Context, key string, selected *int, labels []string) bool {
+	return segmentedLabeled(c, key, selected, labels, nil)
+}
+
+func segmentedLabeled(c *ui.Context, key string, selected *int, labels, accessLabels []string) bool {
 	pal := palOf(c)
 	seg := ui.SegmentedBase(c.Key(key), selected, len(labels))
 	seg.Track.Padding(4).Gap(3).Radius(999).Background(pal.segTrack).Border(1, pal.cardBorder).Shrink(0).Children(func() {
 		for i, l := range labels {
-			s := seg.Segment(i).Height(30).PaddingX(13).Radius(999).Label(l)
+			acc := l
+			if i < len(accessLabels) && accessLabels[i] != "" {
+				acc = accessLabels[i]
+			}
+			s := seg.Segment(i).Height(30).PaddingX(13).Radius(999).Label(acc)
 			switch {
 			case i == *selected:
 				s.Background(pal.segActiveBg).TextColor(pal.segActiveFg)

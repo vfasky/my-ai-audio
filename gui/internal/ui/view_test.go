@@ -43,6 +43,8 @@ type intents struct {
 	jevDeleted                               int
 	keyChecks                                []string
 	hotkeys                                  []string
+	historyShortcuts                         []string
+	historyRecording                         []bool
 	appearances                              []string
 	corrections                              []HistoryCorrection
 }
@@ -88,11 +90,13 @@ func testView(rec *intents) *View {
 				rec.jevSaved = append(rec.jevSaved, c)
 				rec.jevKeys = append(rec.jevKeys, key)
 			},
-			TestJev:       func(c jev.Config, _ string) { rec.jevTested = append(rec.jevTested, c) },
-			DeleteJevKey:  func() { rec.jevDeleted++ },
-			CheckKey:      func(account string) { rec.keyChecks = append(rec.keyChecks, account) },
-			SetHotkey:     func(id string) { rec.hotkeys = append(rec.hotkeys, id) },
-			SetAppearance: func(mode string) { rec.appearances = append(rec.appearances, mode) },
+			TestJev:                     func(c jev.Config, _ string) { rec.jevTested = append(rec.jevTested, c) },
+			DeleteJevKey:                func() { rec.jevDeleted++ },
+			CheckKey:                    func(account string) { rec.keyChecks = append(rec.keyChecks, account) },
+			SetHotkey:                   func(id string) { rec.hotkeys = append(rec.hotkeys, id) },
+			SetHistoryShortcut:          func(id string) { rec.historyShortcuts = append(rec.historyShortcuts, id) },
+			SetHistoryShortcutRecording: func(on bool) { rec.historyRecording = append(rec.historyRecording, on) },
+			SetAppearance:               func(mode string) { rec.appearances = append(rec.appearances, mode) },
 			CorrectHistory: func(c HistoryCorrection) {
 				rec.corrections = append(rec.corrections, c)
 			},
@@ -508,7 +512,7 @@ func TestRecognitionKeepsKeysAcrossEngineSwitches(t *testing.T) {
 	for _, e := range asrEngines() {
 		labels = append(labels, e.Label)
 	}
-	if fmt.Sprint(labels) != "[Apple 本地（SpeechAnalyzer） X-ASR 本地离线（中英混说） 支付宝 MaaS 阿里云百炼 · Omni Realtime（WebSocket） 火山引擎豆包 OpenAI 兼容接口（非流式）]" {
+	if fmt.Sprint(labels) != "[Apple 本地（SpeechAnalyzer） X-ASR 本地离线（中英混说） 支付宝 MaaS 阿里云百炼 · Omni Realtime（WebSocket） 火山引擎豆包 OpenAI 兼容接口]" {
 		t.Fatalf("providers %q", labels)
 	}
 	var rec intents
@@ -937,6 +941,104 @@ func TestGeneralTabCustomHotkey(t *testing.T) {
 	}
 }
 
+func TestGeneralTabHistoryShortcutPresetsCustomAndErrors(t *testing.T) {
+	var rec intents
+	v := testView(&rec)
+	v.openSettings(settingsGeneralTab)
+	v.Snapshot.HistoryShortcut = "Ctrl+Alt+H"
+	tt := newTester(v)
+	if !tt.HasText("快速打开记录") {
+		t.Fatalf("history shortcut group missing: %q", tt.Texts())
+	}
+
+	// Switch to another preset.
+	if err := tt.Click("⌃ + ⇧ + H"); err != nil || len(rec.historyShortcuts) != 1 || rec.historyShortcuts[0] != "Ctrl+Shift+H" {
+		t.Fatalf("preset select: %v %v", err, rec.historyShortcuts)
+	}
+	v.Snapshot.HistoryShortcut = "Ctrl+Shift+H"
+	tt.Frame()
+
+	// Turn off via accessible label.
+	if err := tt.Click("关闭打开记录快捷键"); err != nil || len(rec.historyShortcuts) != 2 || rec.historyShortcuts[1] != "off" {
+		t.Fatalf("off: %v %v", err, rec.historyShortcuts)
+	}
+	v.Snapshot.HistoryShortcut = "off"
+	tt.Frame()
+
+	// Enter custom mode from Off: starts recording and pauses global shortcut.
+	if err := tt.Click("自定义打开记录快捷键"); err != nil {
+		t.Fatalf("custom click: %v", err)
+	}
+	tt.Frame()
+	if !v.historyShortcutRecording || len(rec.historyRecording) != 1 || !rec.historyRecording[0] {
+		t.Fatalf("recording did not start: active=%v log=%v", v.historyShortcutRecording, rec.historyRecording)
+	}
+	if !tt.HasText("请按下新的快捷键…（按 Esc 取消）") {
+		t.Fatalf("recording prompt missing: %q", tt.Texts())
+	}
+
+	// Reject a bare / shift-only key and show a validation hint while keeping recording active.
+	tt.Key(ui.Shift, ui.KeyR)
+	tt.Frame()
+	if !v.historyShortcutRecording || !tt.HasText("请搭配 ⌘、⌃ 或 ⌥ 修饰键，并避免系统保留快捷键。") {
+		t.Fatalf("invalid shortcut not rejected cleanly: recording=%v texts=%q", v.historyShortcutRecording, tt.Texts())
+	}
+
+	// Capture a valid custom shortcut: saves it and stops recording.
+	tt.Key(ui.Super|ui.Shift, ui.KeyR)
+	tt.Frame()
+	if v.historyShortcutRecording || rec.historyShortcuts[len(rec.historyShortcuts)-1] != "Super+Shift+R" {
+		t.Fatalf("custom capture failed: recording=%v shortcuts=%v", v.historyShortcutRecording, rec.historyShortcuts)
+	}
+	if len(rec.historyRecording) < 2 || rec.historyRecording[len(rec.historyRecording)-1] {
+		t.Fatalf("recording not resumed after capture: %v", rec.historyRecording)
+	}
+	v.Snapshot.HistoryShortcut = "Super+Shift+R"
+	tt.Frame()
+	if !tt.HasText("⌘ + ⇧ + R") || !tt.HasText("重新录制") {
+		t.Fatalf("saved custom label missing: %q", tt.Texts())
+	}
+
+	// Re-enter recording and cancel with Escape.
+	if err := tt.Click("重新录制"); err != nil {
+		t.Fatalf("re-record click: %v", err)
+	}
+	tt.Frame()
+	if !v.historyShortcutRecording {
+		t.Fatal("expected recording active after clicking 重新录制")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if v.historyShortcutRecording {
+		t.Fatal("Escape did not cancel recording")
+	}
+
+	// Leaving the General tab while recording stops recording and resumes the shortcut.
+	if err := tt.Click("重新录制"); err != nil {
+		t.Fatalf("re-record click 2: %v", err)
+	}
+	tt.Frame()
+	v.settingsTab = settingsAITab
+	tt.Frame()
+	if v.historyShortcutRecording || rec.historyRecording[len(rec.historyRecording)-1] {
+		t.Fatalf("tab switch left recording active: %v %v", v.historyShortcutRecording, rec.historyRecording)
+	}
+
+	// Registration error notice appears when enabled and hides when off.
+	v.settingsTab = settingsGeneralTab
+	v.Snapshot.HistoryShortcutError = "快捷键 ⌘ + ⇧ + R 注册失败，可能已被其他应用占用，请更换组合。"
+	tt.Frame()
+	if !tt.HasText(v.Snapshot.HistoryShortcutError) {
+		t.Fatalf("registration error missing: %q", tt.Texts())
+	}
+	v.Snapshot.HistoryShortcut = "off"
+	v.historyShortcutCustom = false
+	tt.Frame()
+	if tt.HasText(v.Snapshot.HistoryShortcutError) {
+		t.Fatal("registration error shown while shortcut is off")
+	}
+}
+
 func TestAdvancedAISectionHoldsJevAndRouting(t *testing.T) {
 	var rec intents
 	v := testView(&rec)
@@ -1017,11 +1119,17 @@ func TestRecognitionOpenAIEngine(t *testing.T) {
 	v.asrSecret = "alipay-key"
 	tt := newTester(v)
 	_ = tt.Click("选择识别引擎")
-	if err := tt.Click("OpenAI 兼容接口（非流式）"); err != nil || v.ASR.Engine != asr.EngineOpenAI {
+	if err := tt.Click("OpenAI 兼容接口"); err != nil || v.ASR.Engine != asr.EngineOpenAI {
 		t.Fatalf("choose OpenAI: %v %+v", err, v.ASR)
 	}
-	if v.asrSecret != "" || !tt.HasText("识别端点") || !tt.HasText("识别模型") {
+	if v.asrSecret != "" || !tt.HasText("识别端点") || !tt.HasText("识别模型") || !tt.HasText("非流式（HTTP）") || !tt.HasText("流式（WebSocket）") {
 		t.Fatalf("OpenAI form or leaked key: %q", tt.Texts())
+	}
+	if v.ASR.Stream {
+		t.Fatalf("OpenAI should default to non-streaming: %+v", v.ASR)
+	}
+	if err := tt.Click("流式（WebSocket）"); err != nil || !v.ASR.Stream {
+		t.Fatalf("toggle OpenAI stream: %v %+v", err, v.ASR)
 	}
 	v.ASR.Endpoint = "https://nvssh.catke.com/v1"
 	v.ASR.Model = "qwen3-asr-1.7b"
@@ -1030,10 +1138,10 @@ func TestRecognitionOpenAIEngine(t *testing.T) {
 	if !slices.Contains(rec.keyChecks, "asr:openai:https://nvssh.catke.com/v1") {
 		t.Fatalf("key check not requested: %v", rec.keyChecks)
 	}
-	if err := tt.Click("测试连接"); err != nil || len(rec.asrTested) != 1 || rec.asrTested[0] != v.ASR {
+	if err := tt.Click("测试连接"); err != nil || len(rec.asrTested) != 1 || rec.asrTested[0] != v.ASR || !rec.asrTested[0].Stream {
 		t.Fatalf("test OpenAI: %v %+v", err, rec.asrTested)
 	}
-	if err := tt.Click("保存并启用"); err != nil || len(rec.asrSaved) != 1 || rec.asrSaved[0] != v.ASR || rec.asrKeys[0] != "openai-key" {
+	if err := tt.Click("保存并启用"); err != nil || len(rec.asrSaved) != 1 || rec.asrSaved[0] != v.ASR || !rec.asrSaved[0].Stream || rec.asrKeys[0] != "openai-key" {
 		t.Fatalf("save OpenAI: %v %+v", err, rec)
 	}
 }
