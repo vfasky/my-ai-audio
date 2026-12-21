@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+- Publish go-voice 0.13.0 with the configurable global shortcut to open the History page from any app and optional WebSocket streaming (`/v1/realtime`) for OpenAI-compatible speech recognition endpoints; refresh the website download links.
+
+- go-voice: add optional WebSocket streaming transport (`Stream` mode via `/v1/realtime` with 16 kHz mono PCM binary frames, partial transcripts, and optional hotword prompt) alongside non-streaming HTTP for OpenAI-compatible speech recognition endpoints. Verified by Go protocol and UI host tests against a local peer; live third-party realtime servers remain unverified.
+
 - go-voice: add a configurable global shortcut to quickly open the History page from any app (`⌃ + ⌥ + H` by default, with `⌃ + ⇧ + H` and `⌘ + ⌃ + H` presets, interactive custom key-combination recording, and an off toggle under Settings → Shortcuts & Appearance), synced with the menu-bar History accelerator and History dock tooltip. Verified by Go host and UI snapshot tests and a signed debug app build; live macOS Carbon hotkey activation across third-party apps remains unverified.
 
 - Publish go-voice 0.12.0 with the optional `X-ASR` local offline bilingual (Chinese-English) streaming speech recognition engine, on-demand China mirror model downloader, resident in-memory inference, local BPE personal-vocabulary hotword biasing, 30-minute silence stream rotation, and macOS Speech Recognition TCC permission decoupling; refresh the website download links and recognition overview.

@@ -6,6 +6,13 @@
 
 Each `## <version>` section is the release note of one signed `go-voice` release. `scripts/release.sh` requires the section in both language files; the Simplified Chinese section is signed into the update manifest and shown in the in-app update window, because the app interface is Chinese. Write user-visible changes only and keep both sections aligned. See [updates and releases](updates.md).
 
+## 0.13.0
+
+- Add a configurable global shortcut to quickly open the History page from any app (`⌃ + ⌥ + H` by default, with `⌃ + ⇧ + H` and `⌘ + ⌃ + H` presets, interactive custom key-combination recording, and an off toggle under Settings › Shortcuts & Appearance), synced with the menu-bar History accelerator and History dock tooltip.
+- Add an optional WebSocket streaming transport mode (`/v1/realtime`, 16 kHz mono PCM binary frames with partial transcripts and optional hotword prompt) alongside non-streaming HTTP for OpenAI-compatible speech recognition endpoints.
+
+Install the Apple Silicon DMG on macOS 26 or later, or choose Check for Updates… in an installed release. Bundled firmware remains 0.3.1. Build and setup instructions are in the [application guide](https://github.com/vfasky/my-ai-audio/blob/go-voice-v0.13.0/gui/README.md). Go, Swift, Bun, and Rust host tests pass; live macOS Carbon global hotkey activation across third-party apps, interactive key recording in the installed bundle, live OpenAI-compatible realtime WebSocket servers, and an update from 0.12.0 remain unverified on a physical Mac.
+
 ## 0.12.0
 
 - Add an optional `X-ASR` local offline bilingual (Chinese-English) streaming speech recognition engine (`X-ASR-zh-en` Zipformer2 transducer via the bundled arm64 `sherpa-onnx` v2.0.4 C runtime), keeping Apple `SpeechAnalyzer` as the factory default so the installer and updates stay lightweight.
